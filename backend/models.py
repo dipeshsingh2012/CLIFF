@@ -32,7 +32,13 @@ class UserProfile(SQLModel, table=True):
     
     # Ground-truth work history blocks for ATS autofill and bullet point extraction
     experience_blocks: List[Dict[str, Any]] = Field(default=[], sa_column=Column(JSON))
-    
+
+    # Structured master resume sections: summary, headline, links, skill_categories, education, projects, certifications, languages
+    resume_sections: Dict[str, Any] = Field(default={}, sa_column=Column(JSON))
+
+    # Structural baseline snapshot parsed from original uploaded PDF/DOCX for non-destructive rebase
+    base_snapshot: Dict[str, Any] = Field(default={}, sa_column=Column(JSON))
+
     # Pre-canned form answers (e.g. work authorization, notice period, compensation)
     standard_answers: Dict[str, str] = Field(default={}, sa_column=Column(JSON))
 
@@ -116,5 +122,25 @@ class JobLearningModule(SQLModel, table=True):
     attempts_count: int = Field(default=0)
     completed_at: Optional[datetime] = Field(default=None)
     graduated_to_profile: bool = Field(default=False)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class TailoredResume(SQLModel, table=True):
+    """Persisted job-tailored resume version with live ATS scoring and original-bullet diffs."""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    job_id: Optional[int] = Field(default=None, foreign_key="job.id", index=True)
+    job_title: str = Field(default="")
+    company: str = Field(default="")
+    tailored_summary: str = Field(default="", sa_column=Column(Text))
+    tailored_experience: List[Dict[str, Any]] = Field(default=[], sa_column=Column(JSON))
+    highlighted_skills: List[str] = Field(default=[], sa_column=Column(JSON))
+    skill_categories: List[Dict[str, Any]] = Field(default=[], sa_column=Column(JSON))
+    match_strategy_notes: str = Field(default="", sa_column=Column(Text))
+    baseline_match_score: int = Field(default=0)
+    tailored_match_score: int = Field(default=0)
+    matched_keywords: List[str] = Field(default=[], sa_column=Column(JSON))
+    missing_keywords: List[str] = Field(default=[], sa_column=Column(JSON))
+    version: int = Field(default=1)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

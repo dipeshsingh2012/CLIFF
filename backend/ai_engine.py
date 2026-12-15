@@ -4,8 +4,7 @@ Provides resilient intelligence extraction, resume tailoring, cover letter gener
 ATS answer synthesis, and job-anchored theoretical LMS module authoring.
 
 Architecture:
-- Primary Provider: Google Vertex AI Gemini (IAM / ADC keyless authentication).
-- Fallback Provider: OpenAI API (gpt-4o-mini if configured).
+- Primary Provider: Google Vertex AI Gemini (IAM / ADC keyless authentication; Gemini 3 Flash + Gemini 3.1 Pro).
 - Safety Net: Deterministic domain-specific heuristics ensuring 100% service availability
   even under total network partition or upstream LLM rate-limiting.
 """
@@ -15,19 +14,36 @@ import re
 import json
 import time
 import logging
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Type
 from dotenv import load_dotenv
+from pydantic import BaseModel
+
+from resume_normalizer import (
+    canonicalize_and_dedupe_skills,
+    group_flat_skills_into_categories,
+    is_present_date,
+    normalize_resume_date,
+    normalize_tailored_resume,
+)
+from resume_schemas import ResumeSchema
 
 load_dotenv()
 
 logger = logging.getLogger("cliff.ai")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 GCP_PROJECT_ID = os.getenv("GCP_PROJECT_ID", "cliff-512020")
-GCP_REGION = os.getenv("GCP_REGION", "us-central1")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GCP_REGION = os.getenv("GCP_REGION", "global")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3-flash")
+GEMINI_PRO_MODEL = os.getenv("GEMINI_PRO_MODEL", "gemini-3.1-pro")
 USE_VERTEX_AI = os.getenv("USE_VERTEX_AI", "true").lower() in ("true", "1", "yes")
+
+_PRO_OPERATIONS = {
+    "tailor_resume",
+    "generate_cover_letter",
+    "generate_job_learning_module",
+    "review_master_resume_ai",
+}
 
 COMMON_HARD_SKILLS = [
     "Python", "JavaScript", "TypeScript", "Java", "C++", "C#", "Go", "Rust", "Ruby", "PHP", "Swift", "Kotlin", "Scala",
@@ -123,65 +139,80 @@ def _safe_parse_json(raw_text: str) -> Optional[dict]:
     return None
 
 
-def _call_llm_json(prompt: str, system_instruction: str = "", operation: str = "ai_task") -> Optional[dict]:
+def _call_llm_json(
+    prompt: str,
+    system_instruction: str = "",
+    operation: str = "ai_task",
+    response_schema: Optional[Type[BaseModel]] = None,
+) -> Optional[dict]:
     """Unified LLM execution gateway.
-    
-    Executes prompt against Vertex AI Gemini, falls back to OpenAI if configured,
-    and records latency and payload telemetry.
-    """
-    start_time = time.perf_counter()
 
-    # 1. Attempt Vertex AI / Gemini
+    Executes prompt against Google Vertex AI Gemini (routing high-reasoning tasks
+    to GEMINI_PRO_MODEL with automatic fallback to GEMINI_MODEL), enforcing native
+    Pydantic v2 structured outputs when `response_schema` is supplied, and falls
+    back to deterministic heuristics if unavailable.
+    """
     client = get_genai_client()
     if client:
-        try:
-            from google.genai import types
-            response = client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    system_instruction=system_instruction or "You are CLIFF, an expert career intelligence AI. Return valid, well-formed JSON only.",
-                    temperature=0.2
+        from google.genai import types
+        models_to_try = (
+            [GEMINI_PRO_MODEL, GEMINI_MODEL]
+            if operation in _PRO_OPERATIONS and GEMINI_PRO_MODEL != GEMINI_MODEL
+            else [GEMINI_MODEL]
+        )
+        for model_name in models_to_try:
+            start_time = time.perf_counter()
+            try:
+                config_kwargs: Dict[str, Any] = {
+                    "response_mime_type": "application/json",
+                    "system_instruction": system_instruction or "You are CLIFF, an expert career intelligence AI. Return valid, well-formed JSON only.",
+                    "temperature": 0.2,
+                }
+                if response_schema is not None:
+                    config_kwargs["response_schema"] = response_schema
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(**config_kwargs),
                 )
-            )
-            duration_ms = (time.perf_counter() - start_time) * 1000.0
-            if response.text:
-                parsed = _safe_parse_json(response.text)
-                if parsed is not None:
-                    logger.info(f"[AI Engine] [provider=vertex_gemini] [{operation}] completed in {duration_ms:.1f}ms")
-                    return parsed
-                logger.warning(f"[AI Engine] [provider=vertex_gemini] [{operation}] Failed to parse JSON response. Snippet: {response.text[:160]}")
-        except Exception as e:
-            duration_ms = (time.perf_counter() - start_time) * 1000.0
-            logger.warning(f"[AI Engine] [provider=vertex_gemini] [{operation}] failed after {duration_ms:.1f}ms: {e}")
+                duration_ms = (time.perf_counter() - start_time) * 1000.0
+                if response.text:
+                    parsed = _safe_parse_json(response.text)
+                    if parsed is not None:
+                        if response_schema is not None:
+                            try:
+                                parsed = response_schema.model_validate(parsed).model_dump()
+                            except Exception as val_exc:
+                                logger.warning(
+                                    "[AI Engine] provider=vertex_gemini model=%s operation=%s state=schema_validation_warning error=%s",
+                                    model_name,
+                                    operation,
+                                    val_exc,
+                                )
+                        logger.info(
+                            "[AI Engine] provider=vertex_gemini model=%s operation=%s duration_ms=%.1f",
+                            model_name,
+                            operation,
+                            duration_ms,
+                        )
+                        return parsed
+                    logger.warning(
+                        "[AI Engine] provider=vertex_gemini model=%s operation=%s state=json_parse_failed snippet=%s",
+                        model_name,
+                        operation,
+                        response.text[:160],
+                    )
+            except Exception as exc:
+                duration_ms = (time.perf_counter() - start_time) * 1000.0
+                logger.warning(
+                    "[AI Engine] provider=vertex_gemini model=%s operation=%s duration_ms=%.1f error=%s",
+                    model_name,
+                    operation,
+                    duration_ms,
+                    exc,
+                )
 
-    # 2. Attempt OpenAI fallback
-    if OPENAI_API_KEY:
-        try:
-            from openai import OpenAI
-            oa_start = time.perf_counter()
-            oa_client = OpenAI(api_key=OPENAI_API_KEY)
-            response = oa_client.chat.completions.create(
-                model="gpt-4o-mini",
-                response_format={"type": "json_object"},
-                messages=[
-                    {"role": "system", "content": system_instruction or "You are CLIFF, an expert career intelligence AI. Return valid JSON only."},
-                    {"role": "user", "content": prompt}
-                ],
-                temperature=0.2
-            )
-            duration_ms = (time.perf_counter() - oa_start) * 1000.0
-            content = response.choices[0].message.content
-            if content:
-                parsed = _safe_parse_json(content)
-                if parsed is not None:
-                    logger.info(f"[AI Engine] [provider=openai] [{operation}] completed in {duration_ms:.1f}ms")
-                    return parsed
-        except Exception as e:
-            logger.warning(f"[AI Engine] [provider=openai] [{operation}] failed: {e}")
-
-    logger.info(f"[AI Engine] [provider=heuristic] [{operation}] Falling back to deterministic heuristics.")
+    logger.info("[AI Engine] provider=heuristic operation=%s state=fallback", operation)
     return None
 
 
@@ -331,63 +362,757 @@ Return a strict JSON object with:
     return result
 
 
-def tailor_resume(master_resume: str, job_title: str, company: str, job_description: str, matched_skills: List[str], missing_skills: List[str]) -> Dict[str, Any]:
-    """Tailors candidate achievements with quantifiable STAR bullets targeting the job description."""
+def _build_grounded_fallback_experience(
+    experience_blocks: Optional[List[Dict[str, Any]]],
+    matched_skills: List[str],
+    job_title: str,
+) -> List[Dict[str, Any]]:
+    """Builds a strictly grounded fallback experience list from real UserProfile blocks."""
+    if experience_blocks:
+        tailored_blocks: List[Dict[str, Any]] = []
+        for block in experience_blocks[:5]:
+            role = str(block.get("role") or block.get("title") or "Experience").strip()
+            company = str(block.get("company") or "").strip()
+            start_date = normalize_resume_date(str(block.get("start_date") or ""))
+            end_date = normalize_resume_date(str(block.get("end_date") or ""))
+            period = str(block.get("period") or block.get("dates") or "").strip()
+            raw_bullets = [str(b).strip() for b in (block.get("bullets") or []) if str(b).strip()]
+            header = f"{role} at {company}" if company and company.lower() not in role.lower() else role
+            tailored_blocks.append({
+                "role": header,
+                "company": company,
+                "location": str(block.get("location") or "").strip(),
+                "start_date": start_date,
+                "end_date": end_date,
+                "is_current": is_present_date(end_date),
+                "period": period,
+                "bullets": list(raw_bullets),
+                "original_bullets": list(raw_bullets),
+                "skills_used": list(block.get("skills_used") or []),
+            })
+        if tailored_blocks:
+            return tailored_blocks
+
+    primary = matched_skills[0] if matched_skills else "core engineering technologies"
+    return [
+        {
+            "role": f"Relevant Experience ({job_title or 'Target Role'})",
+            "company": "",
+            "location": "",
+            "start_date": "",
+            "end_date": "Present",
+            "is_current": True,
+            "period": "Present",
+            "bullets": [
+                f"Deliver production initiatives with {primary} aligned to {job_title or 'role'} goals, improving throughput by [X%].",
+            ],
+            "original_bullets": [],
+            "skills_used": matched_skills[:5],
+        }
+    ]
+
+
+def tailor_resume(
+    master_resume: str,
+    job_title: str,
+    company: str,
+    job_description: str,
+    matched_skills: List[str],
+    missing_skills: List[str],
+    experience_blocks: Optional[List[Dict[str, Any]]] = None,
+    education: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Tailors candidate achievements with Pydantic-enforced structured outputs and normalization."""
+    blocks_json = json.dumps(experience_blocks[:8], ensure_ascii=False) if experience_blocks else "[]"
     prompt = f"""
 You are an elite Career Strategist and Executive Resume Writer.
-Tailor the user's master resume specifically for the job "{job_title}" at "{company}".
+Tailor the candidate's resume specifically for "{job_title}" at "{company}".
+
+STRICT FACTUAL GROUNDING & QUALITY RULES (NON-NEGOTIABLE):
+1. NEVER invent employers, job titles, employment dates, degrees, or fabricated metrics/numbers.
+2. ACTION + CONTEXT + QUANTIFIED IMPACT FORMULA: Every experience bullet MUST follow Action Verb + Technical/Business Context + Quantified Impact.
+3. METRIC PLACEHOLDERS: Whenever a senior or leadership achievement lacks a concrete number in the raw input, insert an explicit bracketed placeholder (e.g. `[X%]`, `[X ms]`, `[$X]`, `[X teams]`) instead of writing a vague responsibility statement, and list each placeholder in `missing_metrics`.
+4. VERB TENSE & VOICE:
+   - If `is_current` is true (`end_date == "Present"`), start bullets with implied first-person PRESENT tense (`Lead`, `Drive`, `Architect`, `Build`).
+   - If `is_current` is false, start bullets with PAST tense (`Led`, `Drove`, `Architected`, `Built`).
+   - NEVER use third-person `-s` forms (`Leads`, `Drives`, `Architects`).
+5. RECENCY BULLET BUDGET:
+   - Current roles or roles ended within the last 5 years: 4–6 bullets.
+   - Roles ended 5–8 years ago: 2–3 bullets.
+   - Roles ended >8 years ago: 1–2 concise summary bullets.
+6. DATES: Format every `start_date` and `end_date` strictly as `MMM YYYY` (e.g., `Jul 2026`) or `Present`.
+7. CATEGORIZED SKILLS: Return 4–5 clean `SkillCategory` groups (e.g., `Leadership & Delivery`, `Cloud & Infrastructure`, `AI & Data`, `Languages & Frameworks`), max 35–40 canonical skills total, ZERO duplicates or synonyms across categories.
+8. Preserve each role's verbatim original bullets in `original_bullets` for side-by-side diffing. Do NOT claim missing skills the candidate does not possess.
 
 Job Description Context:
-\"\"\"{job_description[:2000]}\"\"\"
+\"\"\"{job_description[:12000]}\"\"\"
 
 Matched Skills to Highlight: {json.dumps(matched_skills)}
-Missing Skills to strategically address/bridge: {json.dumps(missing_skills)}
+Missing Skills to Bridge Honestly (for interview strategy only, do not fabricate on resume): {json.dumps(missing_skills)}
 
-Master Resume:
-\"\"\"{master_resume[:3500]}\"\"\"
+Structured Candidate Experience Blocks (Ground Truth):
+{blocks_json}
 
-Return a strict JSON object with:
+Full Master Resume:
+\"\"\"{master_resume[:16000]}\"\"\"
+"""
+    result = _call_llm_json(
+        prompt,
+        system_instruction="You are CLIFF, an executive ATS resume architect. Return strict ResumeSchema JSON only.",
+        operation="tailor_resume",
+        response_schema=ResumeSchema,
+    )
+    if result and isinstance(result, dict):
+        return normalize_tailored_resume(
+            result,
+            experience_blocks=experience_blocks,
+            fallback_skills=matched_skills,
+            education=education,
+        )
+
+    canonical_matched = canonicalize_and_dedupe_skills(matched_skills) or ["Python", "SQL", "System Design"]
+    skills_str = ", ".join(canonical_matched[:6])
+    fallback_raw = {
+        "tailored_summary": (
+            f"Results-driven professional experienced in {skills_str}. "
+            f"Focused on delivering measurable outcomes aligned with {company}'s {job_title} priorities."
+        ),
+        "experience": _build_grounded_fallback_experience(
+            experience_blocks, canonical_matched, job_title
+        ),
+        "skills": group_flat_skills_into_categories(canonical_matched[:14]),
+        "match_strategy_notes": (
+            f"Highlight hands-on work with {', '.join(canonical_matched[:3])}. "
+            f"Prepare concrete examples showing how you ramp quickly on {missing_skills[0] if missing_skills else 'new tooling'}."
+        ),
+    }
+    return normalize_tailored_resume(
+        fallback_raw,
+        experience_blocks=experience_blocks,
+        fallback_skills=canonical_matched,
+        education=education,
+    )
+
+
+_BULLET_PRESET_PROMPTS: Dict[str, str] = {
+    "shorten": "Tighten this bullet to under 22 words using Action + Context + Quantified Impact.",
+    "quantify": "Restructure into Action + Context + Quantified Impact; if a metric is missing from the source text, insert an explicit bracketed placeholder like [X%], [X ms], or [$X] rather than fabricating a number.",
+    "ats_keywords": "Naturally incorporate relevant matched ATS keywords from the job description where truthful to the bullet.",
+    "leadership": "Elevate ownership, cross-functional influence, and architectural/business impact using Action + Context + Quantified Impact (use [X%] or [X teams] placeholders if metrics are missing).",
+}
+
+
+def refine_resume_bullet(
+    bullet: str,
+    instruction: str,
+    job_title: str,
+    company: str,
+    job_description: str,
+    matched_skills: List[str],
+    missing_skills: List[str],
+) -> Dict[str, Any]:
+    """Refines a single resume bullet per a preset or custom instruction without fabricating facts."""
+    directive = _BULLET_PRESET_PROMPTS.get(instruction.strip().lower(), instruction.strip())
+    prompt = f"""
+You are a precision Executive Resume Editor.
+Rewrite ONLY the single resume bullet below for the role "{job_title}" at "{company}".
+
+Instruction: {directive}
+
+STRICT GROUNDING RULES:
+- Do NOT invent new numbers, percentages, employers, or skills not supported by the original bullet or candidate's matched skills.
+- Output a single concise resume bullet (no leading bullet character or markdown).
+
+Matched Candidate Skills: {json.dumps(matched_skills[:15])}
+Job Context Excerpt:
+\"\"\"{job_description[:3000]}\"\"\"
+
+Original Bullet:
+\"\"\"{bullet}\"\"\"
+
+Return strict JSON:
 {{
-  "tailored_summary": "High-impact 3-4 sentence professional summary tailored to {company} positioning the candidate as an ideal match",
-  "tailored_experience": [
-    {{
-      "role": "Title at Company",
-      "bullets": [
-        "High impact achievement bullet with quantifiable metrics (STAR format)",
-        "Technical achievement emphasizing relevant tools"
-      ]
-    }}
-  ],
-  "highlighted_skills": ["Top 8-12 skills most relevant to this role"],
-  "match_strategy_notes": "2-3 strategic tips on how to pitch experience during interviews for this role"
+  "refined_bullet": "The rewritten single resume bullet",
+  "rationale": "One short sentence explaining the improvement"
 }}
 """
-    result = _call_llm_json(prompt, operation="tailor_resume")
-    if not result:
-        skills_str = ", ".join(matched_skills[:6]) or "FastAPI, React, Python, Distributed Systems"
-        result = {
-            "tailored_summary": f"Accomplished Senior Software Engineer specializing in {skills_str}. Proven track record of designing high-availability architectures and delivering scalable web applications aligned with {company}'s engineering objectives.",
-            "tailored_experience": [
-                {
-                    "role": f"Senior Engineer | Scaled Platforms",
-                    "bullets": [
-                        f"Architected core services utilizing {matched_skills[0] if matched_skills else 'Python & FastAPI'}, scaling system throughput by 45% while maintaining sub-second latency.",
-                        f"Led full-lifecycle delivery of distributed features directly addressing requirements analogous to {job_title}.",
-                        "Mentored cross-functional developers and instituted automated CI/CD pipelines achieving 90%+ test coverage."
-                    ]
-                },
-                {
-                    "role": "Full Stack Engineer | Production Applications",
-                    "bullets": [
-                        f"Developed high-throughput API microservices and dynamic user interfaces using {matched_skills[1] if len(matched_skills) > 1 else 'React and TypeScript'}.",
-                        "Spearheaded database query optimization and caching, reducing P99 latency by 60%."
-                    ]
-                }
-            ],
-            "highlighted_skills": matched_skills[:10] if matched_skills else ["Python", "FastAPI", "React", "TypeScript", "Docker", "AWS", "SQL"],
-            "match_strategy_notes": f"Emphasize your hands-on expertise with {', '.join(matched_skills[:3]) if matched_skills else 'core stack'}. Frame your experience with distributed systems to bridge any unfamiliar tools."
+    result = _call_llm_json(prompt, operation="refine_resume_bullet")
+    if result and isinstance(result, dict) and str(result.get("refined_bullet", "")).strip():
+        return {
+            "refined_bullet": str(result["refined_bullet"]).strip().lstrip("•-* "),
+            "rationale": str(result.get("rationale") or "Refined bullet for clarity and role alignment.").strip(),
         }
-    return result
+
+    # Deterministic offline heuristic fallback
+    cleaned = bullet.strip().lstrip("•-* ")
+    key = instruction.strip().lower()
+    if key == "shorten":
+        words = cleaned.split()
+        refined = " ".join(words[:20]).rstrip(",;:") + ("." if not cleaned.endswith(".") else "")
+        rationale = "Condensed bullet to improve scannability."
+    elif key == "ats_keywords" and matched_skills:
+        top_kw = next((kw for kw in matched_skills if kw.lower() not in cleaned.lower()), None)
+        refined = f"{cleaned.rstrip('.')} leveraging {top_kw}." if top_kw else cleaned
+        rationale = f"Aligned bullet with matched ATS keyword ({top_kw})." if top_kw else "Bullet already covers key matched terms."
+    elif key == "leadership":
+        refined = f"Led and drove {cleaned[0].lower() + cleaned[1:]}" if len(cleaned) > 1 and not cleaned.lower().startswith("led ") else cleaned
+        rationale = "Strengthened ownership framing."
+    else:
+        refined = cleaned
+        rationale = "Preserved factual bullet (offline heuristic mode)."
+    return {"refined_bullet": refined, "rationale": rationale}
+
+
+_MASTER_BULLET_PRESETS = {
+    "shorten": "Condense to one crisp, scannable line (14-20 words) using Action + Context + Quantified Impact.",
+    "quantify": "Restructure into Action + Context + Quantified Impact; insert bracketed placeholders ([X%], [X ms], [$X]) where metrics are missing rather than fabricating numbers.",
+    "impact": "Sharpen business and technical impact, removing filler words and passive voice (use [X%] placeholders if metrics are absent).",
+    "leadership": "Elevate technical ownership, cross-functional influence, and mentoring using Action + Context + Quantified Impact (never third-person -s verbs).",
+    "split_bullets": "Split this dense paragraph into 2-5 separate, crisp resume bullets (one distinct initiative per bullet) matching the candidate's existing bullet length and voice.",
+    "polish_summary": "Rewrite into a crisp 2-3 sentence executive professional summary grounded strictly in the input.",
+}
+
+
+def _split_text_into_bullets(text: str, max_bullets: int = 6) -> List[str]:
+    """Deterministically splits multi-sentence or multi-line notes into separate crisp bullets."""
+    chunks: List[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip().lstrip("•-* ")
+        if not line:
+            continue
+        # Split long multi-sentence paragraphs on sentence boundaries (avoiding e.g./i.e. abbreviations)
+        if len(line.split()) > 32:
+            sentences = re.split(r"(?<!\be\.g)(?<!\bi\.e)(?<!\bDr)(?<!\bMr)(?<!\bMs)\.\s+(?=[A-Z])", line)
+            for s in sentences:
+                s_clean = re.sub(r"^(Additionally|Also|Furthermore|Moreover),?\s+", "", s.strip(), flags=re.IGNORECASE)
+                if len(s_clean) >= 12:
+                    s_clean = s_clean[0].upper() + s_clean[1:]
+                    chunks.append(s_clean if s_clean.endswith(".") else f"{s_clean}.")
+        else:
+            chunks.append(line if line.endswith(".") else f"{line}.")
+    return chunks[:max_bullets] or [text.strip()]
+
+
+def refine_master_bullet(
+    bullet: str,
+    instruction: str,
+    role: str = "",
+    company: str = "",
+    skills: Optional[List[str]] = None,
+    style_exemplars: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Refines or splits a master resume bullet/summary while mirroring the candidate's existing style."""
+    key = instruction.strip().lower()
+    directive = _MASTER_BULLET_PRESETS.get(key, instruction.strip())
+    role_ctx = f"{role} at {company}".strip(" at") or "Candidate Master Resume"
+    exemplars = style_exemplars or {}
+    sample_bullets = exemplars.get("sample_bullets") or []
+    target_words = exemplars.get("avg_bullet_words") or 20
+    is_split = key == "split_bullets" or (key != "polish_summary" and len(bullet.split()) > 42)
+
+    style_block = (
+        f"EXISTING RESUME STYLE EXEMPLARS (mirror this exact voice, tense, formatting, and ~{target_words}-word bullet length):\n"
+        + "\n".join(f"- {b}" for b in sample_bullets[:5])
+        if sample_bullets
+        else f"Target crisp single-line resume bullets (~{target_words} words each, strong past-tense action verbs)."
+    )
+    split_note = (
+        "The input covers multiple initiatives. Decompose it into 2-5 separate crisp bullets in `refined_bullets` (each ~15-28 words, one achievement per bullet). Never return a single multi-sentence paragraph."
+        if is_split
+        else "Output a single concise bullet (15-28 words, no leading bullet character or markdown)."
+    )
+
+    prompt = f"""
+You are a precision Executive Resume Editor.
+Rewrite the text below for the candidate's Master Resume ({role_ctx}).
+
+Instruction: {directive}
+Formatting Rule: {split_note}
+
+{style_block}
+
+STRICT GROUNDING RULES:
+- Mirror the candidate's existing resume style, tense, and density.
+- Do NOT invent metrics, percentages, employers, titles, or tools not supported by the original text or candidate skills.
+- Return plain text only (no leading bullet character or markdown).
+
+Candidate Skills: {json.dumps((skills or [])[:20])}
+Original Text:
+\"\"\"{bullet}\"\"\"
+
+Return strict JSON:
+{{
+  "refined_bullet": "Primary rewritten text (or first bullet if split)",
+  "refined_bullets": ["Bullet 1", "Bullet 2"],
+  "rationale": "One short sentence explaining the improvement"
+}}
+"""
+    result = _call_llm_json(prompt, operation="refine_master_bullet")
+    if result and isinstance(result, dict):
+        raw_list = [str(b).strip().lstrip("•-* ") for b in (result.get("refined_bullets") or []) if str(b).strip()]
+        primary = str(result.get("refined_bullet") or (raw_list[0] if raw_list else "")).strip().lstrip("•-* ")
+        if primary:
+            bullets_out = raw_list if (is_split and len(raw_list) > 1) else [primary]
+            return {
+                "refined_bullet": primary,
+                "refined_bullets": bullets_out,
+                "rationale": str(result.get("rationale") or "Refined to match your resume style.").strip(),
+            }
+
+    cleaned = bullet.strip().lstrip("•-* ")
+    if is_split:
+        parts = _split_text_into_bullets(cleaned, max_bullets=5)
+        return {
+            "refined_bullet": parts[0],
+            "refined_bullets": parts,
+            "rationale": f"Split dense paragraph into {len(parts)} crisp, scannable bullets (offline heuristic).",
+        }
+    if key == "shorten":
+        words = cleaned.split()
+        refined = " ".join(words[:20]).rstrip(",;:") + ("." if words and not cleaned.endswith(".") else "")
+        rationale = "Condensed bullet to match concise resume length."
+    elif key == "leadership":
+        refined = f"Led and delivered {cleaned[0].lower() + cleaned[1:]}" if len(cleaned) > 1 and not cleaned.lower().startswith("led ") else cleaned
+        rationale = "Strengthened ownership framing (offline heuristic)."
+    elif key in {"quantify", "impact"}:
+        refined = cleaned[0].upper() + cleaned[1:] if len(cleaned) > 1 else cleaned
+        if refined and not refined.endswith("."):
+            refined += "."
+        rationale = "Normalized impact phrasing (offline heuristic)."
+    else:
+        refined = cleaned
+        rationale = "Preserved factual text (offline heuristic mode)."
+    return {"refined_bullet": refined, "refined_bullets": [refined], "rationale": rationale}
+
+
+def _heuristic_coach_turn(
+    messages: List[Dict[str, str]],
+    target_section: str,
+    current_draft: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Deterministic offline conversational fallback: splits notes into crisp bullets & asks missing-detail questions."""
+    user_texts = [str(m.get("content") or "").strip() for m in messages if m.get("role") == "user" and str(m.get("content") or "").strip()]
+    combined = "\n".join(user_texts)
+    bullets = _split_text_into_bullets(combined, max_bullets=5)
+    extracted = _heuristic_skill_extraction(combined)
+    suggested = list(extracted.get("extracted_hard_skills") or [])[:10]
+
+    questions: List[str] = []
+    has_dates = bool(re.search(r"\b(20\d{2}|19\d{2}|present|current)\b", combined, re.IGNORECASE))
+    has_metrics = bool(re.search(r"\d+%|\$\d|\d+x\b|\b\d+\s*(ms|s|sec|min|hrs|hours|hospitals|users|teams|engineers|k|m)\b", combined, re.IGNORECASE))
+    draft = dict(current_draft) if isinstance(current_draft, dict) else {}
+
+    if target_section == "summary":
+        summary = " ".join(bullets[:3])
+        if not has_metrics:
+            questions.append("What headline metric or years-of-experience scope best anchors your summary?")
+        questions.append("Which target seniority or domain (e.g., Staff Engineer, Engineering Manager, Healthcare AI) should this emphasize?")
+        return {
+            "assistant_message": "I drafted an updated Professional Summary from what you shared. Answer any question below to sharpen it further, or merge it anytime.",
+            "follow_up_questions": questions[:3],
+            "target_section": "summary",
+            "updated_draft": None,
+            "draft_summary": summary,
+            "suggested_skills": suggested,
+            "is_ready_to_merge": len(summary) >= 80,
+        }
+
+    if target_section == "experience":
+        if not draft.get("company"):
+            questions.append("What was your exact job title, company name, and date range for this role?")
+        elif not has_dates:
+            questions.append("What start and end dates should we list for this role?")
+        if not has_metrics:
+            questions.append("Can you share concrete impact numbers (e.g., % reduction in rejections/faxing, pipeline throughput, or # of hospitals/users served)?")
+        if len(suggested) < 3:
+            questions.append("Which core technologies, cloud platforms, or ML frameworks should we highlight?")
+        updated_block = {
+            "role": draft.get("role") or "Engineering Leader / Senior Engineer",
+            "company": draft.get("company") or "",
+            "location": draft.get("location") or "",
+            "start_date": draft.get("start_date") or "",
+            "end_date": draft.get("end_date") or "Present",
+            "skills_used": suggested[:8],
+            "bullets": bullets,
+        }
+    else:
+        if not draft.get("name"):
+            questions.append("What is the project name, timeframe, and link (if public)?")
+        if not has_metrics:
+            questions.append("What measurable outcome or adoption did this project achieve?")
+        updated_block = {
+            "name": draft.get("name") or (bullets[0][:50] if bullets else "New Project"),
+            "role": draft.get("role") or "Lead Engineer",
+            "url": draft.get("url") or "",
+            "period": draft.get("period") or "Present",
+            "tech_stack": suggested[:8],
+            "bullets": bullets,
+        }
+
+    return {
+        "assistant_message": f"I structured your update into {len(bullets)} concise bullets matching standard resume formatting. Want to add a few more specifics before merging?",
+        "follow_up_questions": questions[:3],
+        "target_section": target_section,
+        "updated_draft": updated_block,
+        "draft_summary": "",
+        "suggested_skills": suggested,
+        "is_ready_to_merge": len(bullets) >= 2 and has_metrics and has_dates,
+    }
+
+
+def _format_benchmark_section(exemplars: Dict[str, Any]) -> str:
+    """Formats the candidate's strongest existing role as a depth & style benchmark."""
+    bench = exemplars.get("benchmark_role")
+    if isinstance(bench, dict) and bench.get("bullets"):
+        header = f"{bench.get('role') or 'Senior Role'} at {bench.get('company') or 'Prior Company'}"
+        bullets_str = "\n".join(f"- {b}" for b in bench["bullets"][:7])
+        return (
+            f"BENCHMARK EXISTING ROLE ({header}) — MATCH THIS ARCHITECTURAL DEPTH, EXECUTIVE TONE, AND SPECIFICITY:\n"
+            f"{bullets_str}"
+        )
+    sample_bullets = exemplars.get("sample_bullets") or []
+    target_words = exemplars.get("avg_bullet_words") or 20
+    if sample_bullets:
+        return (
+            f"CANDIDATE'S EXISTING RESUME BULLETS (strictly mirror this voice, tense, and ~{target_words}-word length):\n"
+            + "\n".join(f"- {b}" for b in sample_bullets[:6])
+        )
+    return f"Format bullets crisply (~{target_words} words each, starting with strong implied first-person action verbs)."
+
+
+_EXECUTIVE_GRAMMAR_AND_DEPTH_RULES = """
+DEPTH & EXECUTIVE EXPANSION RULES (for Senior / EM / Director roles):
+- Expand brief user notes into 5–7 comprehensive, executive-grade bullets matching the benchmark role's depth across:
+  1. Team scope & org leadership (squad count, headcount, delivery ownership).
+  2. System architecture & technical governance (HLDs/LLDs, scalability, security/regulatory compliance such as HIPAA).
+  3. Core platform/pipeline engineering with concrete tech stack and throughput/latency framing.
+  4. Cross-functional stakeholder alignment (Clinical, Data Science, Product, UX) and business/clinical outcomes.
+  5. People growth & engineering excellence (OKRs, design/code reviews, mentoring).
+
+STRICT GRAMMAR & STYLE RULES:
+- BAN participial comma splices (NEVER write "<Verb> X, powering Y" or "<Verb> X, enabling Y"; write "<Verb> X to power Y" or "<Verb> X that powers Y").
+- ELIMINATE passive or wordy filler ("more efficient and rapid", "responsible for", "helped with").
+- Insert explicit bracketed metric placeholders ([X%], [X ms], [$X], [X]) whenever quantitative scale is missing from the raw notes—never fabricate numbers.
+- Use implied first-person active verbs (present tense `Lead`/`Drive`/`Architect` for current roles; past tense `Led`/`Drove`/`Architected` for past roles; NEVER third-person `-s` forms like `Leads`).
+"""
+
+
+def coach_master_resume_turn(
+    messages: List[Dict[str, str]],
+    target_section: str = "experience",
+    current_draft: Optional[Dict[str, Any]] = None,
+    existing_skills: Optional[List[str]] = None,
+    style_exemplars: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Runs one conversational AI Resume Coach turn: updates live style-matched draft & asks targeted follow-up questions."""
+    exemplars = style_exemplars or {}
+    style_section = _format_benchmark_section(exemplars)
+    transcript = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in messages[-16:])
+
+    prompt = f"""
+You are CLIFF's Executive Resume Coach conversing with a candidate to update their Master Resume.
+Target section: "{target_section}" (experience, project, or summary).
+
+{style_section}
+
+{_EXECUTIVE_GRAMMAR_AND_DEPTH_RULES}
+
+CONVERSATION & FORMATTING RULES:
+1. Never dump multiple initiatives into one long paragraph. Produce 5–7 separate, crisp, executive-grade bullets for senior/leadership roles (3–5 for IC/project blocks) matching the benchmark role above.
+2. STRICT GROUNDING: Never invent numbers, percentages, employers, titles, or dates. Use `[X%]` / `[X]` placeholders where numbers are missing AND ask 2–3 specific follow-up questions to draw them out.
+3. Preserve details from earlier turns and `current_draft` while weaving in any new facts from the user's latest message.
+
+Existing Profile Skills: {json.dumps((existing_skills or [])[:25])}
+Current Live Draft JSON: {json.dumps(current_draft or {})}
+
+Conversation Transcript:
+\"\"\"{transcript}\"\"\"
+
+Return strict JSON:
+{{
+  "assistant_message": "Warm, concise 1-2 sentence coaching reply acknowledging what you updated and inviting the user to answer the follow-up questions (or merge if happy).",
+  "follow_up_questions": [
+    "Specific question 1 targeting missing impact/metrics/dates",
+    "Specific question 2 targeting scale/architecture/stack"
+  ],
+  "draft_summary": "2-3 sentence summary if target_section=='summary', else empty string",
+  "updated_draft": {{
+    "role": "Exact Role Title (for experience)",
+    "company": "Company Name (if provided, else empty string)",
+    "name": "Project Name (for project)",
+    "location": "Location if provided else empty",
+    "start_date": "Start date if provided else empty",
+    "end_date": "End date or Present if provided else empty",
+    "period": "Period string (for project)",
+    "url": "URL if provided else empty",
+    "skills_used": ["skill1", "skill2"],
+    "tech_stack": ["tech1", "tech2"],
+    "bullets": ["Crisp style-matched bullet 1", "Crisp style-matched bullet 2", "Crisp style-matched bullet 3"]
+  }},
+  "suggested_skills": ["New technical/domain skills mentioned by the user"],
+  "is_ready_to_merge": true
+}}
+"""
+    result = _call_llm_json(prompt, operation="coach_master_resume_turn")
+    if result and isinstance(result, dict):
+        draft_block = result.get("updated_draft") if target_section != "summary" else None
+        draft_summary = str(result.get("draft_summary") or "").strip() if target_section == "summary" else ""
+        questions = [str(q).strip() for q in (result.get("follow_up_questions") or []) if str(q).strip()][:3]
+        skills = [str(s).strip() for s in (result.get("suggested_skills") or []) if str(s).strip()][:15]
+        msg = str(result.get("assistant_message") or "Updated your draft based on what you shared.").strip()
+        if (target_section == "summary" and draft_summary) or (target_section != "summary" and isinstance(draft_block, dict)):
+            if isinstance(draft_block, dict) and isinstance(draft_block.get("bullets"), list):
+                draft_block["bullets"] = [str(b).strip().lstrip("•-* ") for b in draft_block["bullets"] if str(b).strip()]
+            return {
+                "assistant_message": msg,
+                "follow_up_questions": questions,
+                "target_section": target_section,
+                "updated_draft": draft_block,
+                "draft_summary": draft_summary,
+                "suggested_skills": skills,
+                "is_ready_to_merge": bool(result.get("is_ready_to_merge", len(questions) == 0)),
+            }
+    return _heuristic_coach_turn(messages, target_section, current_draft)
+
+
+def _normalize_review_auto_fix(raw_fix: Any) -> Optional[Dict[str, Any]]:
+    """Normalizes LLM auto_fix payloads so indices are ints and value keys are canonical."""
+    if not isinstance(raw_fix, dict):
+        return None
+    ftype = str(raw_fix.get("type") or "").strip().lower()
+    if ftype == "update_summary":
+        val = str(raw_fix.get("value") or raw_fix.get("summary") or raw_fix.get("text") or "").strip()
+        return {"type": "update_summary", "value": val} if val else None
+    if ftype == "add_skills":
+        skills = [str(s).strip() for s in (raw_fix.get("skills") or []) if str(s).strip()]
+        return {"type": "add_skills", "skills": skills} if skills else None
+    if ftype == "update_experience_field":
+        try:
+            exp_idx = int(raw_fix.get("exp_index"))
+        except (TypeError, ValueError):
+            return None
+        field = str(raw_fix.get("field") or "").strip()
+        val = str(raw_fix.get("value") or "").strip()
+        if field in {"role", "title", "company", "location", "start_date", "end_date"} and val:
+            return {"type": "update_experience_field", "exp_index": exp_idx, "field": field, "value": val}
+        return None
+    if ftype == "replace_bullet":
+        try:
+            exp_idx = int(raw_fix.get("exp_index"))
+            b_idx = int(raw_fix.get("bullet_index"))
+        except (TypeError, ValueError):
+            return None
+        val = str(raw_fix.get("value") or raw_fix.get("bullet") or raw_fix.get("text") or "").strip().lstrip("•-* ")
+        return {"type": "replace_bullet", "exp_index": exp_idx, "bullet_index": b_idx, "value": val} if val else None
+    if ftype == "split_bullet":
+        try:
+            exp_idx = int(raw_fix.get("exp_index"))
+            b_idx = int(raw_fix.get("bullet_index"))
+        except (TypeError, ValueError):
+            return None
+        bullets = [str(b).strip().lstrip("•-* ") for b in (raw_fix.get("bullets") or []) if str(b).strip()]
+        return {"type": "split_bullet", "exp_index": exp_idx, "bullet_index": b_idx, "bullets": bullets} if len(bullets) > 1 else None
+    return None
+
+
+def review_master_resume_ai(
+    summary: str,
+    skills: List[str],
+    experience_blocks: List[Dict[str, Any]],
+    deterministic_issues: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Performs holistic AI audit of the Master Resume (summary alignment, tense, impact) and merges deterministic checks."""
+    prompt = f"""
+You are CLIFF's Principal Resume Auditor reviewing a candidate's complete Master Resume.
+Deterministic timeline/structure checks ALREADY found these issues (do NOT duplicate them):
+{json.dumps([{"id": i["id"], "title": i["title"]} for i in deterministic_issues])}
+
+Review the resume below for:
+1. Summary alignment: Does the Professional Summary reflect the candidate's NEWEST role, seniority, and domain? If stale, provide a rewritten grounded summary in `auto_fix`.
+2. Verb tense consistency: Past roles should use past tense; current ('Present') role should use consistent strong action verbs.
+3. Missing high-value skills mentioned in experience bullets that are absent from `skills`.
+4. Impact clarity: Flag any vague bullets lacking measurable scope (never fabricate numbers).
+
+STRICT GROUNDING: Never invent employers, dates, or metrics.
+ACTIONABILITY RULE: For EVERY issue where a grounded fix is possible (rewriting a stale summary, fixing verb tense on a bullet, tightening/splitting a bullet, adding missing skills, or updating a previous role's end_date), you MUST populate `auto_fix` with one of the supported shapes below rather than returning null!
+
+Resume Data:
+- Summary: {json.dumps(summary)}
+- Skills: {json.dumps(skills[:35])}
+- Experience Blocks: {json.dumps(experience_blocks[:8])}
+
+Return strict JSON:
+{{
+  "executive_verdict": "1-2 sentence honest overall review of the Master Resume",
+  "ai_issues": [
+    {{
+      "id": "unique-slug",
+      "severity": "high | medium | low",
+      "category": "timeline | summary | skills | style | impact",
+      "title": "Short actionable title",
+      "detail": "1-2 sentence explanation",
+      "auto_fix": {{"type": "update_summary", "value": "Concrete grounded rewrite"}}
+    }}
+  ]
+}}
+Supported `auto_fix` shapes (always provide one when grounded; use null ONLY if the user must supply missing metrics):
+- {{"type": "update_summary", "value": "Rewritten 2-3 sentence summary reflecting latest role"}}
+- {{"type": "add_skills", "skills": ["SkillA", "SkillB"]}}
+- {{"type": "update_experience_field", "exp_index": 1, "field": "end_date", "value": "2024-01"}}
+- {{"type": "replace_bullet", "exp_index": 0, "bullet_index": 1, "value": "Rewritten crisp bullet with corrected tense/impact"}}
+- {{"type": "split_bullet", "exp_index": 0, "bullet_index": 0, "bullets": ["Crisp bullet 1", "Crisp bullet 2"]}}
+"""
+    result = _call_llm_json(prompt, operation="review_master_resume_ai")
+    ai_issues: List[Dict[str, Any]] = []
+    verdict = ""
+    if result and isinstance(result, dict):
+        verdict = str(result.get("executive_verdict") or "").strip()
+        seen_ids = {i["id"] for i in deterministic_issues}
+        for raw in (result.get("ai_issues") or [])[:6]:
+            if not isinstance(raw, dict):
+                continue
+            iid = str(raw.get("id") or f"ai-issue-{len(ai_issues)}").strip()
+            if iid in seen_ids:
+                continue
+            seen_ids.add(iid)
+            sev = str(raw.get("severity") or "medium").lower()
+            if sev not in {"high", "medium", "low"}:
+                sev = "medium"
+            cat = str(raw.get("category") or "style").lower()
+            if cat not in {"timeline", "summary", "skills", "style", "impact"}:
+                cat = "style"
+            ai_issues.append({
+                "id": iid,
+                "severity": sev,
+                "category": cat,
+                "title": str(raw.get("title") or "Resume improvement suggestion").strip(),
+                "detail": str(raw.get("detail") or "").strip(),
+                "auto_fix": _normalize_review_auto_fix(raw.get("auto_fix")),
+            })
+
+    combined = list(deterministic_issues) + ai_issues
+    penalty = sum(18 if i["severity"] == "high" else 9 if i["severity"] == "medium" else 4 for i in combined)
+    overall_score = max(35, min(100, 100 - penalty))
+    if not verdict:
+        verdict = (
+            "Your Master Resume looks clean, chronologically consistent, and ATS-ready."
+            if not combined
+            else f"Found {len(combined)} item(s) to polish—review timeline dates, summary alignment, and skills below."
+        )
+    return {
+        "overall_score": overall_score,
+        "executive_verdict": verdict,
+        "issues": combined,
+    }
+
+
+def _heuristic_notes_intake(notes: str, target_section: str) -> Dict[str, Any]:
+    """Deterministic offline fallback converting rough career notes into a resume draft."""
+    raw_lines = [ln.strip().lstrip("•-* ") for ln in notes.splitlines() if ln.strip()]
+    bullets = [ln if ln.endswith(".") else f"{ln}." for ln in raw_lines[:6]]
+    if not bullets:
+        bullets = [notes.strip()]
+    extracted = _heuristic_skill_extraction(notes)
+    suggested = list(extracted.get("extracted_hard_skills") or [])
+    if target_section == "summary":
+        summary = " ".join(bullets[:3])
+        return {
+            "target_section": "summary",
+            "draft_block": None,
+            "draft_summary": summary,
+            "suggested_skills": suggested[:10],
+            "rationale": "Synthesized summary draft from your notes (offline heuristic).",
+        }
+    if target_section == "project":
+        return {
+            "target_section": "project",
+            "draft_block": {
+                "name": raw_lines[0][:60] if raw_lines else "New Project",
+                "role": "Creator / Lead Engineer",
+                "url": "",
+                "period": "Present",
+                "tech_stack": suggested[:6],
+                "bullets": bullets,
+            },
+            "draft_summary": "",
+            "suggested_skills": suggested[:10],
+            "rationale": "Structured your notes into a project block (offline heuristic).",
+        }
+    return {
+        "target_section": "experience",
+        "draft_block": {
+            "role": "Software Engineer",
+            "company": "Company Name",
+            "location": "",
+            "start_date": "",
+            "end_date": "Present",
+            "skills_used": suggested[:6],
+            "bullets": bullets,
+        },
+        "draft_summary": "",
+        "suggested_skills": suggested[:10],
+        "rationale": "Structured your notes into an experience block (offline heuristic).",
+    }
+
+
+def synthesize_notes_to_master_resume(
+    notes: str,
+    target_section: str = "experience",
+    existing_skills: Optional[List[str]] = None,
+    style_exemplars: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Transforms rough candidate notes into a benchmark-matched experience/project block or summary."""
+    style_section = _format_benchmark_section(style_exemplars or {})
+    prompt = f"""
+You are an Executive Resume Coach helping a candidate update their Master Resume from rough notes.
+Target section: "{target_section}" (one of: experience, project, summary).
+
+{style_section}
+
+{_EXECUTIVE_GRAMMAR_AND_DEPTH_RULES}
+
+STRICT GROUNDING RULES:
+- Use ONLY facts, tools, companies, roles, and numbers mentioned in the notes. Never fabricate metrics; insert `[X%]` / `[X]` placeholders where scale is missing.
+- Format dates strictly as `MMM YYYY` or `Present`.
+
+Existing Profile Skills: {json.dumps((existing_skills or [])[:25])}
+Candidate Rough Notes:
+\"\"\"{notes[:6000]}\"\"\"
+
+Return strict JSON:
+{{
+  "draft_summary": "2-3 sentence summary if target_section=='summary', else empty string",
+  "draft_block": {{
+    "role": "Role or Title",
+    "company": "Company (for experience)",
+    "name": "Project Name (for project)",
+    "location": "Location if mentioned else empty",
+    "start_date": "Start date if mentioned else empty",
+    "end_date": "End date or Present if mentioned else empty",
+    "period": "Period string (for project)",
+    "url": "URL if mentioned else empty",
+    "skills_used": ["skill1", "skill2"],
+    "tech_stack": ["tech1", "tech2"],
+    "bullets": ["Action-verb bullet 1", "Action-verb bullet 2"]
+  }},
+  "suggested_skills": ["New technical skills detected in the notes"],
+  "rationale": "One short sentence summarizing what was drafted"
+}}
+"""
+    result = _call_llm_json(prompt, operation="synthesize_notes_to_master_resume")
+    if result and isinstance(result, dict):
+        draft_block = result.get("draft_block") if target_section != "summary" else None
+        draft_summary = str(result.get("draft_summary") or "").strip() if target_section == "summary" else ""
+        skills = [str(s).strip() for s in (result.get("suggested_skills") or []) if str(s).strip()]
+        if (target_section == "summary" and draft_summary) or (target_section != "summary" and isinstance(draft_block, dict)):
+            return {
+                "target_section": target_section,
+                "draft_block": draft_block,
+                "draft_summary": draft_summary,
+                "suggested_skills": skills[:15],
+                "rationale": str(result.get("rationale") or "Drafted structured master resume update.").strip(),
+            }
+    return _heuristic_notes_intake(notes, target_section)
 
 
 def generate_cover_letter(

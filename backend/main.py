@@ -12,19 +12,37 @@ import uuid
 import time
 import base64
 import logging
+from urllib.parse import urlsplit, urlunsplit
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Literal
 from contextlib import asynccontextmanager
 
 import pypdf
 import docx
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, BackgroundTasks
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, BackgroundTasks, Request
+from fastapi.responses import HTMLResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from sqlmodel import Session, select
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field as PydanticField
 
-from models import UserProfile, Job, JobIntelligence, ResumeUploadTask, JobLearningModule
+from models import UserProfile, Job, JobIntelligence, ResumeUploadTask, JobLearningModule, TailoredResume
 from database import engine, create_db_and_tables, get_session
+from resume_builder import (
+    compute_resume_ats_score,
+    upsert_tailored_resume,
+    update_tailored_resume_content,
+    refine_and_persist_bullet,
+    serialize_tailored_resume,
+    build_resume_docx,
+    build_resume_print_html,
+    sanitize_export_filename,
+)
+from scraper import (
+    fetch_and_parse_url,
+    rewrite_html_for_proxy,
+    generate_reader_mode_html,
+    BROWSER_HEADERS
+)
 from ai_engine import (
     parse_job_intelligence,
     tailor_resume,
@@ -32,7 +50,22 @@ from ai_engine import (
     draft_ats_answer,
     generate_learning_roadmap,
     generate_job_learning_module,
-    parse_resume_to_structured_profile
+    parse_resume_to_structured_profile,
+    refine_master_bullet,
+    synthesize_notes_to_master_resume,
+    coach_master_resume_turn,
+    review_master_resume_ai,
+)
+from master_resume import (
+    deduplicate_skills,
+    resolve_resume_sections,
+    synthesize_master_resume_text,
+    serialize_master_resume,
+    build_master_resume_docx,
+    build_master_resume_print_html,
+    master_export_filename,
+    extract_style_exemplars,
+    audit_master_resume_deterministic,
 )
 
 logging.basicConfig(
@@ -50,15 +83,22 @@ SERVICE_ACCOUNT_EMAIL = os.getenv("SERVICE_ACCOUNT_EMAIL", "cliff-app-sa-prod@cl
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifecycle manager handling database schema initialization and initial seed data."""
+    logger.info("[Lifespan] CLIFF Backend starting up. Initializing schema and seed checks...")
     create_db_and_tables()
     try:
         with Session(engine) as session:
             existing_jobs = session.exec(select(Job)).first()
             if not existing_jobs:
+                logger.info("[Lifespan] No existing jobs found in database. Seeding initial portfolio roles...")
                 seed_sample_jobs(session)
+            else:
+                total_jobs = len(session.exec(select(Job)).all())
+                logger.info(f"[Lifespan] Existing jobs verified in database ({total_jobs} jobs present).")
     except Exception as e:
-        logger.warning(f"[Lifespan] Sample job seeding skipped: {e}")
+        logger.warning(f"[Lifespan] Sample job seeding check encountered note: {e}")
+    logger.info("[Lifespan] CLIFF Backend startup complete. Ready to receive requests.")
     yield
+    logger.info("[Lifespan] CLIFF Backend shutting down. Cleaning up connections...")
 
 
 app = FastAPI(
@@ -67,6 +107,35 @@ app = FastAPI(
     description="Local-first Career Intelligence and Job Tracking Engine",
     lifespan=lifespan
 )
+
+@app.middleware("http")
+async def log_requests_middleware(request: Request, call_next):
+    """ASGI request/response logging middleware recording latency, status, and correlation IDs."""
+    req_id = request.headers.get("x-request-id", f"req_{uuid.uuid4().hex[:8]}")
+    client_host = request.client.host if request.client else "unknown"
+    method = request.method
+    url_path = request.url.path
+    query_str = f"?{request.url.query}" if request.url.query else ""
+    content_length = request.headers.get("content-length", "0")
+
+    start_time = time.perf_counter()
+    logger.info(f"[{req_id}] >>> {method} {url_path}{query_str} (client={client_host}, content_length={content_length}B)")
+
+    try:
+        response = await call_next(request)
+        duration_ms = (time.perf_counter() - start_time) * 1000.0
+        response.headers["x-request-id"] = req_id
+        response.headers["x-response-time-ms"] = f"{duration_ms:.2f}"
+
+        status_code = response.status_code
+        log_level = logger.warning if status_code >= 400 else logger.info
+        log_level(f"[{req_id}] <<< {method} {url_path} -> {status_code} ({duration_ms:.1f}ms)")
+        return response
+    except Exception as exc:
+        duration_ms = (time.perf_counter() - start_time) * 1000.0
+        logger.error(f"[{req_id}] !!! {method} {url_path} EXCEPTION after {duration_ms:.1f}ms: {exc}", exc_info=True)
+        raise exc
+
 
 # CORS configuration allowing Chrome extensions, LinkedIn, and React frontend
 app.add_middleware(
@@ -88,8 +157,10 @@ app.add_middleware(
 
 def seed_sample_jobs(session: Session):
     """Seeds realistic engineering roles if the jobs table is empty on startup."""
+    start_time = time.perf_counter()
     profile = session.exec(select(UserProfile)).first()
     candidate_skills = profile.skills if profile else ["Python", "FastAPI", "React", "Docker", "PostgreSQL"]
+    logger.info(f"[Lifespan Seed] Seeding sample jobs using candidate skills: {candidate_skills[:5]}...")
 
     sample_jobs = [
         {
@@ -186,7 +257,9 @@ Requirements:
         )
         session.add(job_intel)
         session.commit()
-    logger.info("[Lifespan] Sample jobs seeded successfully.")
+        logger.info(f"[Lifespan Seed] Seeded '{job.title}' @ '{job.company}' -> Job ID={job.id} (match_score={job.match_score}%, matched={len(job_intel.matched_skills)}, missing={len(job_intel.missing_skills)})")
+    seed_duration = (time.perf_counter() - start_time) * 1000.0
+    logger.info(f"[Lifespan] Sample jobs seeded successfully ({len(sample_jobs)} jobs created in {seed_duration:.1f}ms).")
 
 
 # --- Request / Response Schemas ---
@@ -212,6 +285,11 @@ class JobCreatePayload(BaseModel):
     company_size: Optional[str] = ""
     company_industry: Optional[str] = ""
     hiring_manager: Optional[Dict[str, Any]] = None
+
+
+class UrlIngestPayload(BaseModel):
+    url: str
+    auto_save: Optional[bool] = True
 
 
 class StatusUpdatePayload(BaseModel):
@@ -245,6 +323,162 @@ class TailorResumePayload(BaseModel):
     job_title: Optional[str] = ""
     company: Optional[str] = ""
     job_description: Optional[str] = ""
+
+
+class SkillCategoryPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    category: str = PydanticField(min_length=1, max_length=80)
+    items: List[str] = PydanticField(default_factory=list)
+
+
+class BulletItemPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = PydanticField(default="", max_length=1200)
+    missing_metrics: List[str] = PydanticField(default_factory=list)
+
+
+class TailoredExperienceItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: str = PydanticField(min_length=1, max_length=200)
+    title: Optional[str] = PydanticField(default="", max_length=200)
+    company: Optional[str] = PydanticField(default="", max_length=160)
+    location: Optional[str] = PydanticField(default="", max_length=160)
+    start_date: Optional[str] = PydanticField(default="", max_length=60)
+    end_date: Optional[str] = PydanticField(default="", max_length=60)
+    is_current: Optional[bool] = False
+    period: Optional[str] = PydanticField(default="", max_length=120)
+    bullets: List[str] = PydanticField(default_factory=list)
+    bullet_items: List[BulletItemPayload] = PydanticField(default_factory=list)
+    original_bullets: List[str] = PydanticField(default_factory=list)
+    skills_used: List[str] = PydanticField(default_factory=list)
+
+
+class TailoredResumeUpdatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tailored_summary: Optional[str] = PydanticField(default=None, max_length=4000)
+    tailored_experience: Optional[List[TailoredExperienceItem]] = None
+    highlighted_skills: Optional[List[str]] = None
+    skill_categories: Optional[List[SkillCategoryPayload]] = None
+    match_strategy_notes: Optional[str] = PydanticField(default=None, max_length=4000)
+
+
+class RefineBulletPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    exp_index: int = PydanticField(ge=0)
+    bullet_index: int = PydanticField(ge=0)
+    instruction: str = PydanticField(min_length=2, max_length=300)
+
+
+class MasterExperienceBlockPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: Optional[str] = PydanticField(default="", max_length=200)
+    title: Optional[str] = PydanticField(default="", max_length=200)
+    company: Optional[str] = PydanticField(default="", max_length=160)
+    location: Optional[str] = PydanticField(default="", max_length=160)
+    start_date: Optional[str] = PydanticField(default="", max_length=60)
+    end_date: Optional[str] = PydanticField(default="", max_length=60)
+    is_current: Optional[bool] = False
+    period: Optional[str] = PydanticField(default="", max_length=120)
+    skills_used: List[str] = PydanticField(default_factory=list)
+    bullets: List[str] = PydanticField(default_factory=list)
+    bullet_items: List[BulletItemPayload] = PydanticField(default_factory=list)
+
+
+class MasterProjectBlockPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Optional[str] = PydanticField(default="", max_length=200)
+    role: Optional[str] = PydanticField(default="", max_length=160)
+    url: Optional[str] = PydanticField(default="", max_length=300)
+    period: Optional[str] = PydanticField(default="", max_length=120)
+    tech_stack: List[str] = PydanticField(default_factory=list)
+    bullets: List[str] = PydanticField(default_factory=list)
+
+
+class MasterEducationBlockPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    school: Optional[str] = PydanticField(default="", max_length=200)
+    degree: Optional[str] = PydanticField(default="", max_length=200)
+    field: Optional[str] = PydanticField(default="", max_length=160)
+    start_date: Optional[str] = PydanticField(default="", max_length=60)
+    end_date: Optional[str] = PydanticField(default="", max_length=60)
+    location: Optional[str] = PydanticField(default="", max_length=160)
+    gpa: Optional[str] = PydanticField(default="", max_length=40)
+
+
+class MasterCertificationPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Optional[str] = PydanticField(default="", max_length=200)
+    issuer: Optional[str] = PydanticField(default="", max_length=160)
+    year: Optional[str] = PydanticField(default="", max_length=40)
+
+
+class SocialLinkPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    label: str = PydanticField(min_length=1, max_length=60)
+    url: str = PydanticField(min_length=1, max_length=500)
+
+
+class MasterResumeUpdatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    full_name: Optional[str] = PydanticField(default=None, max_length=160)
+    headline: Optional[str] = PydanticField(default=None, max_length=240)
+    email: Optional[str] = PydanticField(default=None, max_length=160)
+    phone: Optional[str] = PydanticField(default=None, max_length=60)
+    location: Optional[str] = PydanticField(default=None, max_length=160)
+    linkedin_url: Optional[str] = PydanticField(default=None, max_length=300)
+    github_url: Optional[str] = PydanticField(default=None, max_length=300)
+    portfolio_url: Optional[str] = PydanticField(default=None, max_length=300)
+    links: Optional[List[SocialLinkPayload]] = None
+    summary: Optional[str] = PydanticField(default=None, max_length=4000)
+    skills: Optional[List[str]] = None
+    skill_categories: Optional[List[SkillCategoryPayload]] = None
+    experience_blocks: Optional[List[MasterExperienceBlockPayload]] = None
+    projects: Optional[List[MasterProjectBlockPayload]] = None
+    education: Optional[List[MasterEducationBlockPayload]] = None
+    certifications: Optional[List[MasterCertificationPayload]] = None
+    languages: Optional[List[str]] = None
+    sync_plain_text: bool = True
+
+
+class MasterRefineBulletPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    bullet: str = PydanticField(min_length=3, max_length=1500)
+    instruction: str = PydanticField(min_length=2, max_length=300)
+    role: str = PydanticField(default="", max_length=200)
+    company: str = PydanticField(default="", max_length=160)
+    skills: List[str] = PydanticField(default_factory=list)
+
+
+class MasterIntakeNotesPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    notes: str = PydanticField(min_length=10, max_length=6000)
+    target_section: Literal["experience", "project", "summary"] = "experience"
+
+
+class MasterSyncTextPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    raw_text: Optional[str] = PydanticField(default=None, max_length=30000)
+
+
+class MasterCoachMessagePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: Literal["user", "assistant"]
+    content: str = PydanticField(min_length=2, max_length=6000)
+
+
+class MasterCoachChatPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    messages: List[MasterCoachMessagePayload] = PydanticField(min_length=1, max_length=30)
+    target_section: Literal["experience", "project", "summary"] = "experience"
+    current_draft: Optional[Dict[str, Any]] = None
+
+
+class MasterReviewPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    summary: Optional[str] = PydanticField(default=None, max_length=4000)
+    skills: Optional[List[str]] = None
+    skill_categories: Optional[List[SkillCategoryPayload]] = None
+    experience_blocks: Optional[List[MasterExperienceBlockPayload]] = None
 
 
 class CoverLetterPayload(BaseModel):
@@ -379,9 +613,11 @@ def _commit_parsed_profile_and_rescore(session: Session, parsed_profile: Dict[st
     existing_skills = profile.skills or []
     new_skills = parsed_profile.get("skills", [])
     profile.skills = sorted(list(set(existing_skills + new_skills)))
+    logger.info(f"[Profile Commit] Merging skills: {len(existing_skills)} existing + {len(new_skills)} parsed -> {len(profile.skills)} total unique skills.")
 
     if parsed_profile.get("experience_blocks"):
         profile.experience_blocks = parsed_profile["experience_blocks"]
+        logger.info(f"[Profile Commit] Updated experience blocks: {len(profile.experience_blocks)} blocks.")
 
     # Merge standard answers
     current_std = profile.standard_answers or {}
@@ -394,10 +630,13 @@ def _commit_parsed_profile_and_rescore(session: Session, parsed_profile: Dict[st
     session.add(profile)
     session.commit()
     session.refresh(profile)
+    logger.info(f"[Profile Commit] Master profile updated in database: '{profile.full_name}' ({profile.email})")
 
     # Re-calculate match scores across saved jobs
     jobs = session.exec(select(Job)).all()
     rescored_count = 0
+    rescore_start = time.perf_counter()
+    logger.info(f"[Profile Rescore] Initiating synchronous re-scoring across {len(jobs)} jobs in pipeline...")
     for job in jobs:
         intel = session.exec(select(JobIntelligence).where(JobIntelligence.job_id == job.id)).first()
         if intel:
@@ -407,18 +646,24 @@ def _commit_parsed_profile_and_rescore(session: Session, parsed_profile: Dict[st
                 company=job.company,
                 candidate_skills=profile.skills
             )
+            old_score = job.match_score
             job.match_score = parsed["match_score"]
             intel.matched_skills = parsed["matched_skills"]
             intel.missing_skills = parsed["missing_skills"]
             session.add(job)
             session.add(intel)
             rescored_count += 1
+            logger.debug(f"[Profile Rescore] Job ID={job.id} ('{job.title}'): {old_score}% -> {job.match_score}%")
     session.commit()
+    rescore_duration = (time.perf_counter() - rescore_start) * 1000.0
+    logger.info(f"[Profile Rescore] Completed pipeline re-scoring: {rescored_count} jobs updated in {rescore_duration:.1f}ms.")
     return rescored_count
 
 
 def _rescore_jobs_background(candidate_skills: List[str]):
     """Background task recalculating job match scores without blocking HTTP response."""
+    bg_start = time.perf_counter()
+    logger.info(f"[Profile Background] Commencing asynchronous job re-scoring with {len(candidate_skills)} skills...")
     try:
         with Session(engine) as bg_session:
             jobs = bg_session.exec(select(Job)).all()
@@ -437,9 +682,10 @@ def _rescore_jobs_background(candidate_skills: List[str]):
                     bg_session.add(job)
                     bg_session.add(intel)
             bg_session.commit()
-            logger.info(f"[Profile] Background job re-scoring completed for {len(jobs)} jobs.")
+            duration_ms = (time.perf_counter() - bg_start) * 1000.0
+            logger.info(f"[Profile Background] Background job re-scoring completed for {len(jobs)} jobs in {duration_ms:.1f}ms.")
     except Exception as e:
-        logger.warning(f"[Profile] Background job re-scoring failed: {e}")
+        logger.warning(f"[Profile Background] Background job re-scoring failed: {e}", exc_info=True)
 
 
 # --- 1. System & Profile Endpoints ---
@@ -448,6 +694,7 @@ def _rescore_jobs_background(candidate_skills: List[str]):
 @app.get("/api/health")
 def health_check():
     """Liveness probe reporting backend availability."""
+    logger.debug("[Health Check] Probe received: reporting operational status.")
     return {"status": "ok", "app": "CLIFF Backend", "timestamp": datetime.now(timezone.utc).isoformat()}
 
 
@@ -456,7 +703,9 @@ def get_user_profile(session: Session = Depends(get_session)):
     """Retrieves the candidate's master profile and skills matrix."""
     profile = session.exec(select(UserProfile)).first()
     if not profile:
+        logger.warning("[Profile] Profile requested but UserProfile table is empty.")
         raise HTTPException(status_code=404, detail="User profile not initialized")
+    logger.info(f"[Profile] Fetched candidate profile: '{profile.full_name}' ({len(profile.skills or [])} skills, {len(profile.experience_blocks or [])} experiences)")
     return profile
 
 
@@ -469,10 +718,12 @@ def update_user_profile(
     """Updates candidate profile fields and schedules asynchronous pipeline re-scoring."""
     profile = session.exec(select(UserProfile)).first()
     if not profile:
+        logger.info("[Profile] No profile existed during update; creating initial Alex Rivera candidate profile.")
         profile = UserProfile(full_name="Alex Rivera", email="alex@example.com", phone="")
         session.add(profile)
 
     update_data = payload.model_dump(exclude_unset=True)
+    logger.info(f"[Profile Update] Updating candidate fields: {list(update_data.keys())} for '{profile.full_name}'")
     for key, value in update_data.items():
         setattr(profile, key, value)
 
@@ -481,8 +732,10 @@ def update_user_profile(
     session.refresh(profile)
 
     if profile.skills:
+        logger.info(f"[Profile Update] Scheduling background re-scoring task for {len(profile.skills)} skills.")
         background_tasks.add_task(_rescore_jobs_background, profile.skills)
 
+    logger.info(f"[Profile Update] Profile updated successfully: '{profile.full_name}' ({len(profile.skills or [])} skills)")
     return profile
 
 
@@ -492,25 +745,39 @@ async def upload_and_parse_resume(
     session: Session = Depends(get_session)
 ):
     """Multipart upload endpoint: parses resume text, updates profile, and re-scores jobs."""
-    logger.info(f"[Resume Ingest] Ingesting file: '{file.filename}' ({file.content_type})")
+    start_time = time.perf_counter()
+    logger.info(f"[Resume Ingest] Ingesting multipart file: '{file.filename}' (content_type={file.content_type})")
     content = await file.read()
-    if len(content) == 0:
+    content_len = len(content)
+    if content_len == 0:
+        logger.warning(f"[Resume Ingest] Rejected empty file upload: '{file.filename}'")
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
+    logger.info(f"[Resume Ingest] Read {content_len} bytes from '{file.filename}'. Extracting document text...")
     try:
         raw_text = extract_text_from_file(file.filename, content)
     except Exception as e:
-        logger.error(f"[Resume Ingest] Error extracting text from {file.filename}: {e}")
+        logger.error(f"[Resume Ingest] Error extracting text from {file.filename}: {e}", exc_info=True)
         raise HTTPException(status_code=400, detail=f"Failed to read file: {str(e)}")
 
-    if len(raw_text) < 20:
+    raw_text_len = len(raw_text)
+    logger.info(f"[Resume Ingest] Extracted {raw_text_len} characters of raw text from '{file.filename}'.")
+    if raw_text_len < 20:
+        logger.warning(f"[Resume Ingest] Insufficient text extracted ({raw_text_len} chars) from '{file.filename}'")
         raise HTTPException(status_code=400, detail="Could not extract readable text from document.")
 
+    parse_start = time.perf_counter()
     parsed_profile = parse_resume_to_structured_profile(raw_text)
+    parse_duration = (time.perf_counter() - parse_start) * 1000.0
+    logger.info(f"[Resume Ingest] Structured profile parsed in {parse_duration:.1f}ms: name='{parsed_profile.get('full_name')}', skills_count={len(parsed_profile.get('skills', []))}")
+
+    commit_start = time.perf_counter()
     rescored_count = _commit_parsed_profile_and_rescore(session, parsed_profile, raw_text)
+    commit_duration = (time.perf_counter() - commit_start) * 1000.0
 
     profile = session.exec(select(UserProfile)).first()
-    logger.info(f"[Resume Ingest] Upload parsed. Profile updated, {rescored_count} jobs rescored.")
+    total_duration = (time.perf_counter() - start_time) * 1000.0
+    logger.info(f"[Resume Ingest] Upload processing complete in {total_duration:.1f}ms (commit={commit_duration:.1f}ms). Profile updated, {rescored_count} jobs rescored.")
 
     return {
         "status": "success",
@@ -527,10 +794,13 @@ def get_signed_upload_url(
     session: Session = Depends(get_session)
 ):
     """Generates a Google Cloud Storage v4 signed PUT URL for direct browser uploads."""
+    start_time = time.perf_counter()
     bucket_name = GCS_RESUMES_BUCKET
     task_id = str(uuid.uuid4())
+    logger.info(f"[Storage Signed URL] Request received for filename='{payload.filename}', content_type='{payload.content_type}', task_id={task_id}")
 
     if not bucket_name:
+        logger.info("[Storage Signed URL] GCS_RESUMES_BUCKET not configured; returning local fallback mode.")
         return {
             "mode": "local",
             "task_id": task_id,
@@ -595,10 +865,12 @@ def get_signed_upload_url(
             )
             session.add(task)
             session.commit()
+            logger.debug(f"[Storage Signed URL] Persisted ResumeUploadTask record {task_id}")
         except Exception as te:
-            logger.warning(f"[Storage] Could not persist tracking task {task_id}: {te}")
+            logger.warning(f"[Storage Signed URL] Could not persist tracking task {task_id}: {te}")
 
-        logger.info(f"[Storage] Signed URL generated: task_id={task_id}, object={object_name}")
+        duration_ms = (time.perf_counter() - start_time) * 1000.0
+        logger.info(f"[Storage Signed URL] Generated signed PUT URL in {duration_ms:.1f}ms: task_id={task_id}, bucket={bucket_name}, object={object_name}")
         return {
             "mode": "gcs",
             "task_id": task_id,
@@ -609,7 +881,7 @@ def get_signed_upload_url(
             "expires_in_seconds": 900
         }
     except Exception as e:
-        logger.warning(f"[Storage] GCS signed URL generation failed ({e}), falling back to local mode.")
+        logger.warning(f"[Storage Signed URL] GCS signed URL generation failed ({e}), falling back to local mode.")
         return {
             "mode": "local",
             "task_id": task_id,
@@ -623,8 +895,10 @@ def get_resume_upload_status(task_id: str, session: Session = Depends(get_sessio
     """Status polling endpoint for frontend to check asynchronous resume parsing progress."""
     task = session.exec(select(ResumeUploadTask).where(ResumeUploadTask.task_id == task_id)).first()
     if not task:
+        logger.warning(f"[Storage Status] Task ID '{task_id}' not found.")
         raise HTTPException(status_code=404, detail=f"Task {task_id} not found.")
 
+    logger.info(f"[Storage Status] Polled task {task_id}: status='{task.status}', message='{task.stage_message}'")
     res = {
         "task_id": task.task_id,
         "filename": task.filename,
@@ -648,18 +922,21 @@ async def handle_resume_uploaded_event(
     session: Session = Depends(get_session)
 ):
     """Event-driven Pub/Sub push webhook triggered when a resume lands in Google Cloud Storage."""
+    event_start = time.perf_counter()
     task = None
     try:
         if not payload.message or not payload.message.data:
+            logger.warning("[Pub/Sub Event] Ignored empty push message.")
             return {"status": "ignored", "reason": "Empty message data"}
 
         raw_json_str = base64.b64decode(payload.message.data).decode("utf-8")
         data = json.loads(raw_json_str)
         bucket_name = data.get("bucket") or GCS_RESUMES_BUCKET
         object_name = data.get("name")
-        logger.info(f"[Pub/Sub Event] Ingesting GCS event: {bucket_name}/{object_name}")
+        logger.info(f"[Pub/Sub Event] Processing GCS storage event: {bucket_name}/{object_name}")
 
         if not object_name or not object_name.startswith("resumes/"):
+            logger.info(f"[Pub/Sub Event] Ignored non-resume object: {object_name}")
             return {"status": "ignored", "reason": "Not a resume object"}
 
         filename_part = object_name.split("/")[-1]
@@ -674,6 +951,7 @@ async def handle_resume_uploaded_event(
             task.updated_at = datetime.now(timezone.utc)
             session.add(task)
             session.commit()
+            logger.info(f"[Pub/Sub Event] Task {task_id} transitioned to PROCESSING.")
 
         # Download from GCS
         from google.cloud import storage
@@ -682,6 +960,7 @@ async def handle_resume_uploaded_event(
         blob = bucket.blob(object_name)
 
         if not blob.exists():
+            logger.error(f"[Pub/Sub Event] GCS object '{object_name}' not found in bucket '{bucket_name}'")
             if task:
                 task.status = "FAILED"
                 task.error_message = f"Object '{object_name}' not found in GCS"
@@ -691,9 +970,11 @@ async def handle_resume_uploaded_event(
             return {"status": "error", "reason": "Blob not found"}
 
         content = blob.download_as_bytes()
+        logger.info(f"[Pub/Sub Event] Downloaded {len(content)} bytes from GCS. Extracting text...")
         raw_text = extract_text_from_file(filename_part, content)
 
         if len(raw_text) < 20:
+            logger.warning(f"[Pub/Sub Event] Readable text insufficient ({len(raw_text)} chars).")
             if task:
                 task.status = "FAILED"
                 task.error_message = "Could not extract readable text from document."
@@ -714,7 +995,8 @@ async def handle_resume_uploaded_event(
             session.add(task)
             session.commit()
 
-        logger.info(f"[Pub/Sub Event] Processed {object_name} successfully. {rescored_count} jobs rescored.")
+        total_ms = (time.perf_counter() - event_start) * 1000.0
+        logger.info(f"[Pub/Sub Event] Processed {object_name} successfully in {total_ms:.1f}ms. {rescored_count} jobs rescored.")
         return {"status": "success", "task_id": task_id, "rescored_jobs_count": rescored_count}
 
     except Exception as e:
@@ -734,15 +1016,17 @@ async def process_uploaded_resume(
     session: Session = Depends(get_session)
 ):
     """Direct synchronous processor for GCS uploads (fallback if Pub/Sub push notification is delayed)."""
+    start_time = time.perf_counter()
     bucket_name = payload.bucket_name or GCS_RESUMES_BUCKET
     if not bucket_name:
+        logger.warning("[Storage Process] GCS bucket name missing from payload and environment.")
         raise HTTPException(status_code=400, detail="GCS bucket name not provided or configured.")
 
     task = None
     if payload.task_id:
         task = session.exec(select(ResumeUploadTask).where(ResumeUploadTask.task_id == payload.task_id)).first()
 
-    logger.info(f"[Storage Process] Downloading '{payload.object_name}' from bucket '{bucket_name}'...")
+    logger.info(f"[Storage Process] Downloading '{payload.object_name}' from bucket '{bucket_name}' (task_id={payload.task_id})...")
     try:
         from google.cloud import storage
         client = storage.Client()
@@ -750,21 +1034,24 @@ async def process_uploaded_resume(
         blob = bucket.blob(payload.object_name)
 
         if not blob.exists():
+            logger.error(f"[Storage Process] GCS object '{payload.object_name}' not found in bucket '{bucket_name}'")
             raise HTTPException(status_code=404, detail=f"Object '{payload.object_name}' not found in bucket '{bucket_name}'.")
 
         content = blob.download_as_bytes()
         filename = payload.object_name.split("/")[-1]
+        logger.info(f"[Storage Process] Downloaded {len(content)} bytes for '{filename}'. Extracting text...")
     except Exception as e:
-        logger.error(f"[Storage Process] GCS download error: {e}")
+        logger.error(f"[Storage Process] GCS download error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to retrieve file from GCS: {str(e)}")
 
     try:
         raw_text = extract_text_from_file(filename, content)
     except Exception as e:
-        logger.error(f"[Storage Process] Text extraction error: {e}")
+        logger.error(f"[Storage Process] Text extraction error: {e}", exc_info=True)
         raise HTTPException(status_code=400, detail=f"Failed to read file: {str(e)}")
 
     if len(raw_text) < 20:
+        logger.warning(f"[Storage Process] Insufficient text extracted ({len(raw_text)} chars).")
         raise HTTPException(status_code=400, detail="Could not extract readable text from document.")
 
     parsed_profile = parse_resume_to_structured_profile(raw_text)
@@ -781,6 +1068,8 @@ async def process_uploaded_resume(
         session.add(task)
         session.commit()
 
+    duration_ms = (time.perf_counter() - start_time) * 1000.0
+    logger.info(f"[Storage Process] Storage resume processing completed in {duration_ms:.1f}ms: profile updated with {len(profile.skills)} skills, {rescored_count} jobs rescored.")
     return {
         "status": "success",
         "message": f"Resume parsed from Cloud Storage! Extracted {len(profile.skills)} skills and {len(profile.experience_blocks or [])} experience blocks.",
@@ -794,16 +1083,241 @@ async def process_uploaded_resume(
 
 # --- 2. Job Pipeline Endpoints ---
 
+@app.post("/api/jobs/from-url")
+async def ingest_job_from_url(payload: UrlIngestPayload, session: Session = Depends(get_session)):
+    """Fetches any job URL, parses out main content, extracts AI job intelligence, and optionally saves to pipeline."""
+    target_url = payload.url.strip()
+    if not target_url or not (target_url.startswith("http://") or target_url.startswith("https://")):
+        logger.warning(f"[Jobs Ingest from URL] Rejected invalid URL: '{target_url}'")
+        raise HTTPException(status_code=400, detail="Invalid URL. Must begin with http:// or https://")
+
+    start_time = time.perf_counter()
+    logger.info(f"[Jobs Ingest from URL] Ingesting URL: {target_url} (auto_save={payload.auto_save})")
+
+    try:
+        scraped = await fetch_and_parse_url(target_url)
+    except Exception as e:
+        logger.error(f"[Jobs Ingest from URL] Fetch failed for {target_url}: {e}", exc_info=True)
+        raise HTTPException(status_code=422, detail=f"Failed to fetch and parse URL: {str(e)}")
+
+    profile = session.exec(select(UserProfile)).first()
+    candidate_skills = profile.skills if profile else []
+    logger.info(f"[Jobs Ingest from URL] Page scraped: title='{scraped['title']}', company='{scraped['company']}', desc_len={len(scraped['markdown_description'])} chars. Analyzing with AI...")
+
+    intel_data = parse_job_intelligence(
+        raw_description=scraped["markdown_description"],
+        title=scraped["title"],
+        company=scraped["company"],
+        candidate_skills=candidate_skills
+    )
+
+    if not payload.auto_save:
+        duration_ms = (time.perf_counter() - start_time) * 1000.0
+        logger.info(f"[Jobs Ingest from URL] Preview extraction completed (auto_save=False) in {duration_ms:.1f}ms: match_score={intel_data.get('match_score')}%")
+        return {
+            "success": True,
+            "scraped": scraped,
+            "intelligence": intel_data,
+            "job": None
+        }
+
+    # Auto-save or update database
+    existing_job = session.exec(select(Job).where(Job.url == target_url)).first()
+    if existing_job:
+        old_score = existing_job.match_score
+        existing_job.title = scraped["title"]
+        existing_job.company = scraped["company"]
+        existing_job.location = scraped.get("location") or existing_job.location
+        existing_job.raw_description = scraped["markdown_description"]
+        existing_job.match_score = intel_data["match_score"]
+        if intel_data.get("salary_range"):
+            existing_job.salary_range = intel_data["salary_range"]
+        if intel_data.get("workplace_type"):
+            existing_job.workplace_type = intel_data["workplace_type"]
+        session.add(existing_job)
+        session.commit()
+        session.refresh(existing_job)
+
+        existing_intel = session.exec(select(JobIntelligence).where(JobIntelligence.job_id == existing_job.id)).first()
+        if existing_intel:
+            existing_intel.extracted_hard_skills = intel_data.get("extracted_hard_skills", [])
+            existing_intel.extracted_soft_skills = intel_data.get("extracted_soft_skills", [])
+            existing_intel.experience_level_required = intel_data.get("experience_level_required", "Mid-Senior")
+            existing_intel.missing_skills = intel_data.get("missing_skills", [])
+            existing_intel.matched_skills = intel_data.get("matched_skills", [])
+            existing_intel.summary = intel_data.get("summary", "")
+            existing_intel.role_responsibilities = intel_data.get("role_responsibilities", [])
+            session.add(existing_intel)
+        else:
+            new_intel = JobIntelligence(
+                job_id=existing_job.id,
+                extracted_hard_skills=intel_data.get("extracted_hard_skills", []),
+                extracted_soft_skills=intel_data.get("extracted_soft_skills", []),
+                experience_level_required=intel_data.get("experience_level_required", "Mid-Senior"),
+                missing_skills=intel_data.get("missing_skills", []),
+                matched_skills=intel_data.get("matched_skills", []),
+                summary=intel_data.get("summary", ""),
+                role_responsibilities=intel_data.get("role_responsibilities", [])
+            )
+            session.add(new_intel)
+        session.commit()
+        target_job = existing_job
+        action = "updated"
+        logger.info(f"[Jobs Ingest from URL] Updated existing Job ID={existing_job.id} (match_score: {old_score}% -> {existing_job.match_score}%)")
+    else:
+        new_job = Job(
+            title=scraped["title"],
+            company=scraped["company"],
+            location=scraped.get("location", "Remote"),
+            url=target_url,
+            raw_description=scraped["markdown_description"],
+            status="Saved",
+            match_score=intel_data["match_score"],
+            salary_range=intel_data.get("salary_range", ""),
+            workplace_type=intel_data.get("workplace_type", ""),
+            source="URL Scraper"
+        )
+        session.add(new_job)
+        session.commit()
+        session.refresh(new_job)
+
+        intelligence = JobIntelligence(
+            job_id=new_job.id,
+            extracted_hard_skills=intel_data.get("extracted_hard_skills", []),
+            extracted_soft_skills=intel_data.get("extracted_soft_skills", []),
+            experience_level_required=intel_data.get("experience_level_required", "Mid-Senior"),
+            missing_skills=intel_data.get("missing_skills", []),
+            matched_skills=intel_data.get("matched_skills", []),
+            summary=intel_data.get("summary", ""),
+            role_responsibilities=intel_data.get("role_responsibilities", [])
+        )
+        session.add(intelligence)
+        session.commit()
+        session.refresh(intelligence)
+        target_job = new_job
+        action = "created"
+        logger.info(f"[Jobs Ingest from URL] Created new Job ID={new_job.id} (match_score: {new_job.match_score}%)")
+
+    duration_ms = (time.perf_counter() - start_time) * 1000.0
+    logger.info(f"[Jobs Ingest from URL] Ingest pipeline completed: {action} Job ID={target_job.id} ('{target_job.title}' @ '{target_job.company}') in {duration_ms:.1f}ms")
+
+    return {
+        "success": True,
+        "action": action,
+        "scraped": scraped,
+        "intelligence": intel_data,
+        "job": format_job(target_job)
+    }
+
+
+@app.get("/api/proxy")
+async def proxy_url(url: str, mode: Optional[str] = "live"):
+    """In-app browser proxy endpoint.
+    
+    In 'live' mode: fetches external page, removes framing protection headers (X-Frame-Options/CSP),
+    injects <base href="...">, and renders inside CLIFF's integrated browser.
+    In 'reader' mode: extracts clean typography-optimized reader layout.
+    """
+    target_url = url.strip()
+    if not target_url or not (target_url.startswith("http://") or target_url.startswith("https://")):
+        logger.warning(f"[Proxy] Invalid URL format rejected: '{target_url}'")
+        raise HTTPException(status_code=400, detail="Invalid URL format")
+
+    proxy_start = time.perf_counter()
+    logger.info(f"[Proxy] Incoming proxy request: url='{target_url}', mode='{mode}'")
+
+    if mode == "reader":
+        try:
+            scraped = await fetch_and_parse_url(target_url)
+            html = generate_reader_mode_html(
+                title=scraped["title"],
+                company=scraped["company"],
+                location=scraped["location"],
+                markdown_body=scraped["markdown_description"],
+                source_url=target_url
+            )
+            duration_ms = (time.perf_counter() - proxy_start) * 1000.0
+            logger.info(f"[Proxy] Reader mode served for '{target_url}' ({len(html)} bytes in {duration_ms:.1f}ms)")
+            return HTMLResponse(content=html, status_code=200)
+        except Exception as e:
+            logger.warning(f"[Proxy] Reader mode generation failed for {target_url}: {e}")
+            return HTMLResponse(
+                content=f"<html><body style='font-family:sans-serif;padding:32px;background:#FAF8F5;'><h3>Reader Mode Unavailable</h3><p>{str(e)}</p><p><a href='{target_url}' target='_blank'>Open original external page ↗</a></p></body></html>",
+                status_code=200
+            )
+
+    # Live proxy mode
+    try:
+        import httpx
+        from scraper import BROWSER_HEADERS
+        async with httpx.AsyncClient(headers=BROWSER_HEADERS, follow_redirects=True, timeout=15.0) as client:
+            resp = await client.get(target_url)
+            resp.raise_for_status()
+            final_url = str(resp.url)
+            modified_html = rewrite_html_for_proxy(resp.text, final_url)
+            headers = {
+                "Content-Type": "text/html; charset=utf-8",
+                "Cache-Control": "no-cache"
+            }
+            duration_ms = (time.perf_counter() - proxy_start) * 1000.0
+            logger.info(f"[Proxy] Live proxy served for '{final_url}' ({len(modified_html)} bytes in {duration_ms:.1f}ms)")
+            return HTMLResponse(content=modified_html, status_code=200, headers=headers)
+    except Exception as e:
+        logger.warning(f"[Proxy] Live proxy failed for {target_url} ({e}); falling back to reader mode.")
+        try:
+            scraped = await fetch_and_parse_url(target_url)
+            html = generate_reader_mode_html(
+                title=scraped["title"],
+                company=scraped["company"],
+                location=scraped["location"],
+                markdown_body=scraped["markdown_description"],
+                source_url=target_url
+            )
+            duration_ms = (time.perf_counter() - proxy_start) * 1000.0
+            logger.info(f"[Proxy] Fallback reader mode served for '{target_url}' in {duration_ms:.1f}ms")
+            return HTMLResponse(content=html, status_code=200)
+        except Exception as e2:
+            logger.error(f"[Proxy] Fallback reader mode also failed for {target_url}: {e2}", exc_info=True)
+            return HTMLResponse(
+                content=f"<html><body style='font-family:sans-serif;padding:32px;background:#FAF8F5;color:#292524;'><h3>CLIFF Integrated Browser</h3><p>Unable to embed <code>{target_url}</code> directly ({str(e)}).</p><p><a href='{target_url}' target='_blank' style='display:inline-block;padding:8px 16px;background:#C25E38;color:#fff;border-radius:6px;text-decoration:none;'>Open Directly in New Tab ↗</a></p></body></html>",
+                status_code=200
+            )
+
+
+def _canonicalize_job_url(raw_url: str) -> str:
+    """Normalizes incoming job URLs so ATS sub-routes (e.g. Ashby /application) deduplicate."""
+    cleaned = (raw_url or "").strip()
+    try:
+        parts = urlsplit(cleaned)
+        host = (parts.hostname or "").lower()
+        if host.endswith("ashbyhq.com"):
+            path = re.sub(r"/application/?$", "", parts.path, flags=re.IGNORECASE).rstrip("/")
+            return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+    except Exception as exc:
+        logger.warning("[Jobs Ingest] URL canonicalization fallback for url=%s error=%s", cleaned, exc)
+    return cleaned
+
+
 @app.post("/api/jobs")
 def create_or_ingest_job(payload: JobCreatePayload, session: Session = Depends(get_session)):
     """Ingests or updates a job application, extracting skills and calculating match scores."""
     start_time = time.perf_counter()
-    logger.info(f"[Jobs Ingest] Ingesting '{payload.title}' @ '{payload.company}' (url={payload.url})")
+    canonical_url = _canonicalize_job_url(payload.url)
+    payload.url = canonical_url
+    logger.info(
+        "[Jobs Ingest] Ingesting '%s' @ '%s' (url=%s, source=%s, status=%s)",
+        payload.title,
+        payload.company,
+        canonical_url,
+        payload.source,
+        payload.status,
+    )
 
     profile = session.exec(select(UserProfile)).first()
     candidate_skills = profile.skills if profile else []
+    logger.info("[Jobs Ingest] Comparing requirements against candidate skills (%s skills)...", len(candidate_skills))
 
-    existing_job = session.exec(select(Job).where(Job.url == payload.url)).first()
+    existing_job = session.exec(select(Job).where(Job.url == canonical_url)).first()
 
     intel_data = parse_job_intelligence(
         raw_description=payload.raw_description,
@@ -813,6 +1327,7 @@ def create_or_ingest_job(payload: JobCreatePayload, session: Session = Depends(g
     )
 
     if existing_job:
+        old_score = existing_job.match_score
         existing_job.title = payload.title
         existing_job.company = payload.company
         existing_job.location = payload.location or existing_job.location
@@ -868,7 +1383,7 @@ def create_or_ingest_job(payload: JobCreatePayload, session: Session = Depends(g
         session.commit()
 
         duration_ms = (time.perf_counter() - start_time) * 1000.0
-        logger.info(f"[Jobs Ingest] Updated existing Job ID={existing_job.id} in {duration_ms:.1f}ms")
+        logger.info(f"[Jobs Ingest] Updated existing Job ID={existing_job.id} (match_score: {old_score}% -> {existing_job.match_score}%) in {duration_ms:.1f}ms")
         return {"job": format_job(existing_job), "intelligence": intel_data, "action": "updated"}
 
     # Create new job
@@ -914,13 +1429,14 @@ def create_or_ingest_job(payload: JobCreatePayload, session: Session = Depends(g
     session.refresh(intelligence)
 
     duration_ms = (time.perf_counter() - start_time) * 1000.0
-    logger.info(f"[Jobs Ingest] Created new Job ID={job.id} in {duration_ms:.1f}ms (score={job.match_score}%)")
+    logger.info(f"[Jobs Ingest] Created new Job ID={job.id} in {duration_ms:.1f}ms (score={job.match_score}%, matched={len(intelligence.matched_skills)}, missing={len(intelligence.missing_skills)})")
     return {"job": format_job(job), "intelligence": intel_data, "action": "created"}
 
 
 @app.get("/api/jobs")
 def get_jobs(status: Optional[str] = None, session: Session = Depends(get_session)):
     """Retrieves all tracked jobs, optionally filtered by status, hydrated with intelligence."""
+    start_time = time.perf_counter()
     query = select(Job)
     if status:
         query = query.where(Job.status == status)
@@ -933,7 +1449,8 @@ def get_jobs(status: Optional[str] = None, session: Session = Depends(get_sessio
         item["intelligence"] = intel.model_dump() if intel else None
         results.append(item)
 
-    logger.info(f"[Jobs Query] Returning {len(results)} jobs (filter={repr(status)})")
+    duration_ms = (time.perf_counter() - start_time) * 1000.0
+    logger.info(f"[Jobs Query] Returning {len(results)} jobs (filter={repr(status)}) in {duration_ms:.1f}ms")
     return results
 
 
@@ -942,6 +1459,7 @@ def get_active_job_urls(session: Session = Depends(get_session)):
     """Returns active job URLs for browser extension background synchronization."""
     active_statuses = ["Saved", "Applied", "Interviewing"]
     jobs = session.exec(select(Job).where(Job.status.in_(active_statuses))).all()
+    logger.info(f"[Jobs Sync] Returning {len(jobs)} active job URLs for browser extension.")
     return [{"id": j.id, "url": j.url, "company": j.company, "title": j.title, "status": j.status} for j in jobs]
 
 
@@ -950,10 +1468,12 @@ def get_job_detail(job_id: int, session: Session = Depends(get_session)):
     """Fetches full job metadata and intelligence breakdown by ID."""
     job = session.get(Job, job_id)
     if not job:
+        logger.warning(f"[Job Detail] Job ID={job_id} not found.")
         raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
     intel = session.exec(select(JobIntelligence).where(JobIntelligence.job_id == job.id)).first()
     res = format_job(job)
     res["intelligence"] = intel.model_dump() if intel else None
+    logger.info(f"[Job Detail] Retrieved Job ID={job_id} ('{job.title}' @ '{job.company}', status='{job.status}', match_score={job.match_score}%)")
     return res
 
 
@@ -962,6 +1482,7 @@ def update_job_status(job_id: int, payload: StatusUpdatePayload, session: Sessio
     """Transitions a job status (e.g. Saved -> Applied -> Interviewing)."""
     job = session.get(Job, job_id)
     if not job:
+        logger.warning(f"[Job Status] Cannot update non-existent Job ID={job_id}")
         raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
 
     old_status = job.status
@@ -976,7 +1497,7 @@ def update_job_status(job_id: int, payload: StatusUpdatePayload, session: Sessio
     session.add(job)
     session.commit()
     session.refresh(job)
-    logger.info(f"[Job Status] Job ID={job_id} transitioned: {old_status} -> {job.status}")
+    logger.info(f"[Job Status] Job ID={job_id} ('{job.title}' @ '{job.company}') status transitioned: {old_status} -> {job.status}")
     return job.model_dump()
 
 
@@ -985,7 +1506,11 @@ def delete_job(job_id: int, session: Session = Depends(get_session)):
     """Deletes a job and cascades deletion across learning modules and intelligence."""
     job = session.get(Job, job_id)
     if not job:
+        logger.warning(f"[Job Delete] Cannot delete non-existent Job ID={job_id}")
         raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+
+    title = job.title
+    company = job.company
 
     # 1. Cascade delete child records
     modules = session.exec(select(JobLearningModule).where(JobLearningModule.job_id == job.id)).all()
@@ -995,12 +1520,24 @@ def delete_job(job_id: int, session: Session = Depends(get_session)):
     intels = session.exec(select(JobIntelligence).where(JobIntelligence.job_id == job.id)).all()
     for intel in intels:
         session.delete(intel)
+
+    tailored_resumes = session.exec(select(TailoredResume).where(TailoredResume.job_id == job.id)).all()
+    for tr in tailored_resumes:
+        session.delete(tr)
     session.flush()
 
     # 2. Delete parent job
     session.delete(job)
     session.commit()
-    logger.info(f"[Job Delete] Deleted Job ID={job_id} ({len(intels)} intels, {len(modules)} modules)")
+    logger.info(
+        "[Job Delete] Deleted Job ID=%s ('%s' @ '%s'): cascaded %s intelligence, %s LMS modules, %s tailored resumes.",
+        job_id,
+        title,
+        company,
+        len(intels),
+        len(modules),
+        len(tailored_resumes),
+    )
     return {"message": "Job deleted successfully", "id": job_id}
 
 
@@ -1009,28 +1546,38 @@ def delete_job(job_id: int, session: Session = Depends(get_session)):
 @app.post("/api/ai/parse-job")
 def api_parse_job(payload: ParseJobPayload, session: Session = Depends(get_session)):
     """Parses arbitrary job description text without persisting it."""
+    start_time = time.perf_counter()
     profile = session.exec(select(UserProfile)).first()
     skills = profile.skills if profile else []
-    return parse_job_intelligence(
+    logger.info(f"[AI Parse Job] Parsing ad-hoc job description: title='{payload.title}', company='{payload.company}', desc_len={len(payload.raw_description)} chars, candidate_skills={len(skills)}")
+    result = parse_job_intelligence(
         raw_description=payload.raw_description,
         title=payload.title or "",
         company=payload.company or "",
         candidate_skills=skills
     )
+    duration_ms = (time.perf_counter() - start_time) * 1000.0
+    logger.info(f"[AI Parse Job] Completed in {duration_ms:.1f}ms: score={result.get('match_score')}%, hard_skills={len(result.get('extracted_hard_skills', []))}, matched={len(result.get('matched_skills', []))}")
+    return result
 
 
 @app.post("/api/ai/tailor-resume")
 def api_tailor_resume(payload: TailorResumePayload, session: Session = Depends(get_session)):
-    """Synthesizes role-tailored STAR achievement bullets based on job requirements."""
+    """Synthesizes grounded STAR bullets, computes live ATS lift, and persists per-job version."""
+    start_time = time.perf_counter()
     profile = session.exec(select(UserProfile)).first()
     if not profile:
+        logger.warning("[AI Tailor Resume] User profile not found.")
         raise HTTPException(status_code=404, detail="Profile not found")
 
     title = payload.job_title
     company = payload.company
     description = payload.job_description
-    matched_skills = []
-    missing_skills = []
+    matched_skills: List[str] = []
+    missing_skills: List[str] = []
+    target_hard: List[str] = []
+    target_soft: List[str] = []
+    baseline_score = 0
 
     if payload.job_id:
         job = session.get(Job, payload.job_id)
@@ -1038,26 +1585,538 @@ def api_tailor_resume(payload: TailorResumePayload, session: Session = Depends(g
             title = title or job.title
             company = company or job.company
             description = description or job.raw_description
+            baseline_score = job.match_score or 0
             intel = session.exec(select(JobIntelligence).where(JobIntelligence.job_id == job.id)).first()
             if intel:
-                matched_skills = intel.matched_skills
-                missing_skills = intel.missing_skills
+                matched_skills = list(intel.matched_skills or [])
+                missing_skills = list(intel.missing_skills or [])
+                target_hard = list(intel.extracted_hard_skills or [])
+                target_soft = list(intel.extracted_soft_skills or [])
 
-    return tailor_resume(
+    logger.info(
+        "[AI Tailor Resume] Generating grounded resume for '%s' @ '%s' (job_id=%s, blocks=%s)",
+        title,
+        company,
+        payload.job_id,
+        len(profile.experience_blocks or []),
+    )
+    profile_sections = resolve_resume_sections(profile)
+    generated = tailor_resume(
         master_resume=profile.master_resume_text,
         job_title=title or "Software Engineer",
         company=company or "Company",
         job_description=description or "",
         matched_skills=matched_skills,
-        missing_skills=missing_skills
+        missing_skills=missing_skills,
+        experience_blocks=profile.experience_blocks or [],
+        education=profile_sections.get("education") or [],
     )
+
+    if payload.job_id:
+        saved = upsert_tailored_resume(
+            session=session,
+            job_id=payload.job_id,
+            job_title=title or "Software Engineer",
+            company=company or "Company",
+            generated=generated,
+            baseline_score=baseline_score,
+            target_hard_skills=target_hard,
+            target_soft_skills=target_soft,
+        )
+        response_data = serialize_tailored_resume(saved, education=profile_sections.get("education") or [])
+    else:
+        ats = compute_resume_ats_score(
+            str(generated.get("tailored_summary") or ""),
+            list(generated.get("tailored_experience") or []),
+            list(generated.get("highlighted_skills") or []),
+            target_hard,
+            target_soft,
+        )
+        response_data = {
+            **generated,
+            "baseline_match_score": baseline_score,
+            "tailored_match_score": ats["score"],
+            "matched_keywords": ats["matched_keywords"],
+            "missing_keywords": ats["missing_keywords"],
+        }
+
+    duration_ms = (time.perf_counter() - start_time) * 1000.0
+    logger.info(
+        "[AI Tailor Resume] Completed in %.1fms (job_id=%s, ats=%s)",
+        duration_ms,
+        payload.job_id,
+        response_data.get("tailored_match_score"),
+    )
+    return response_data
+
+
+@app.get("/api/jobs/{job_id}/tailored-resume")
+def get_job_tailored_resume(job_id: int, session: Session = Depends(get_session)):
+    """Fetches the persisted TailoredResume for a tracked job."""
+    record = session.exec(select(TailoredResume).where(TailoredResume.job_id == job_id)).first()
+    if not record:
+        raise HTTPException(status_code=404, detail=f"No tailored resume found for job {job_id}")
+    profile = session.exec(select(UserProfile)).first()
+    edu = resolve_resume_sections(profile).get("education") if profile else None
+    return serialize_tailored_resume(record, education=edu)
+
+
+@app.put("/api/resumes/{resume_id}")
+def update_tailored_resume_endpoint(
+    resume_id: int,
+    payload: TailoredResumeUpdatePayload,
+    session: Session = Depends(get_session),
+):
+    """Saves inline edits to a tailored resume and recomputes its live ATS match score."""
+    record = session.get(TailoredResume, resume_id)
+    if not record:
+        raise HTTPException(status_code=404, detail=f"Tailored resume {resume_id} not found")
+    experience_dicts = (
+        [item.model_dump() for item in payload.tailored_experience]
+        if payload.tailored_experience is not None
+        else None
+    )
+    skill_categories_dicts = (
+        [cat.model_dump() for cat in payload.skill_categories]
+        if payload.skill_categories is not None
+        else None
+    )
+    updated = update_tailored_resume_content(
+        session=session,
+        record=record,
+        tailored_summary=payload.tailored_summary,
+        tailored_experience=experience_dicts,
+        highlighted_skills=payload.highlighted_skills,
+        skill_categories=skill_categories_dicts,
+        match_strategy_notes=payload.match_strategy_notes,
+    )
+    profile = session.exec(select(UserProfile)).first()
+    edu = resolve_resume_sections(profile).get("education") if profile else None
+    return serialize_tailored_resume(updated, education=edu)
+
+
+@app.post("/api/resumes/{resume_id}/refine-bullet")
+def refine_resume_bullet_endpoint(
+    resume_id: int,
+    payload: RefineBulletPayload,
+    session: Session = Depends(get_session),
+):
+    """Refines a single resume bullet with AI, persists it, and recalculates ATS score."""
+    record = session.get(TailoredResume, resume_id)
+    if not record:
+        raise HTTPException(status_code=404, detail=f"Tailored resume {resume_id} not found")
+    try:
+        return refine_and_persist_bullet(
+            session=session,
+            record=record,
+            exp_index=payload.exp_index,
+            bullet_index=payload.bullet_index,
+            instruction=payload.instruction,
+        )
+    except ValueError as exc:
+        logger.warning("[ResumeBuilder] state=invalid_bullet_index resume_id=%s error=%s", resume_id, exc)
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/resumes/{resume_id}/export")
+def export_tailored_resume(
+    resume_id: int,
+    format: str = "docx",
+    session: Session = Depends(get_session),
+):
+    """Exports a persisted TailoredResume as an ATS-safe DOCX or printable HTML (for PDF)."""
+    fmt = (format or "docx").strip().lower()
+    if fmt not in {"docx", "html"}:
+        raise HTTPException(status_code=400, detail="Unsupported export format. Use 'docx' or 'html'.")
+    record = session.get(TailoredResume, resume_id)
+    if not record:
+        raise HTTPException(status_code=404, detail=f"Tailored resume {resume_id} not found")
+    profile = session.exec(select(UserProfile)).first()
+
+    if fmt == "docx":
+        docx_bytes = build_resume_docx(profile, record)
+        filename = sanitize_export_filename(profile.full_name if profile else "Candidate", record.company, "docx")
+        return Response(
+            content=docx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    html_doc = build_resume_print_html(profile, record)
+    return HTMLResponse(content=html_doc, status_code=200)
+
+
+# ──────────────────────────────────────────────────────────────────────
+# MASTER RESUME BUILDER ENDPOINTS
+# ──────────────────────────────────────────────────────────────────────
+
+def _get_or_init_profile(session: Session) -> UserProfile:
+    """Returns the primary UserProfile, creating a baseline record if absent."""
+    profile = session.exec(select(UserProfile)).first()
+    if not profile:
+        profile = UserProfile(full_name="Alex Rivera", email="alex@example.com", phone="")
+        session.add(profile)
+        session.commit()
+        session.refresh(profile)
+    return profile
+
+
+@app.get("/api/master-resume")
+def get_master_resume(session: Session = Depends(get_session)):
+    """Returns the structured Master Resume document assembled from UserProfile."""
+    profile = _get_or_init_profile(session)
+    logger.info("[MasterResume] state=loaded profile_id=%s", profile.id)
+    return serialize_master_resume(profile)
+
+
+@app.put("/api/master-resume")
+def save_master_resume(
+    payload: MasterResumeUpdatePayload,
+    background_tasks: BackgroundTasks,
+    session: Session = Depends(get_session),
+):
+    """Updates structured Master Resume sections on UserProfile, syncs plain text, and rescores jobs."""
+    profile = _get_or_init_profile(session)
+    for field in ("full_name", "email", "phone", "location", "linkedin_url", "github_url", "portfolio_url"):
+        val = getattr(payload, field)
+        if val is not None:
+            setattr(profile, field, val.strip())
+
+    sections = resolve_resume_sections(profile)
+    if payload.skill_categories is not None:
+        from resume_normalizer import flatten_skill_categories, normalize_skill_categories
+        raw_cats = [c.model_dump() for c in payload.skill_categories]
+        normalized_cats = normalize_skill_categories(raw_cats, max_categories=max(5, len(raw_cats)))
+        sections["skill_categories"] = normalized_cats
+        profile.skills = flatten_skill_categories(normalized_cats)
+    elif payload.skills is not None:
+        from resume_normalizer import normalize_skill_categories
+        profile.skills = deduplicate_skills(payload.skills)
+        sections["skill_categories"] = normalize_skill_categories(None, fallback_flat_skills=profile.skills)
+    if payload.experience_blocks is not None:
+        profile.experience_blocks = [b.model_dump() for b in payload.experience_blocks]
+
+    if payload.headline is not None:
+        sections["headline"] = payload.headline.strip()
+    if payload.links is not None:
+        sections["links"] = [l.model_dump() for l in payload.links]
+    if payload.languages is not None:
+        sections["languages"] = [str(lang).strip() for lang in payload.languages if str(lang).strip()]
+    if payload.summary is not None:
+        sections["summary"] = payload.summary.strip()
+    if payload.projects is not None:
+        sections["projects"] = [p.model_dump() for p in payload.projects]
+    if payload.education is not None:
+        sections["education"] = [e.model_dump() for e in payload.education]
+    if payload.certifications is not None:
+        sections["certifications"] = [c.model_dump() for c in payload.certifications]
+    profile.resume_sections = sections
+
+    if payload.sync_plain_text:
+        profile.master_resume_text = synthesize_master_resume_text(profile, sections)
+
+    session.add(profile)
+    session.commit()
+    session.refresh(profile)
+    if profile.skills:
+        background_tasks.add_task(_rescore_jobs_background, profile.skills)
+    logger.info(
+        "[MasterResume] state=saved profile_id=%s roles=%s skills=%s synced_text=%s",
+        profile.id,
+        len(profile.experience_blocks or []),
+        len(profile.skills or []),
+        payload.sync_plain_text,
+    )
+    return serialize_master_resume(profile)
+
+
+@app.post("/api/master-resume/refine-bullet")
+def api_refine_master_bullet(
+    payload: MasterRefineBulletPayload,
+    session: Session = Depends(get_session),
+):
+    """Refines or splits a master resume bullet/summary mirroring the candidate's existing style."""
+    profile = _get_or_init_profile(session)
+    skills = payload.skills or list(profile.skills or [])
+    exemplars = extract_style_exemplars(profile)
+    result = refine_master_bullet(
+        bullet=payload.bullet,
+        instruction=payload.instruction,
+        role=payload.role,
+        company=payload.company,
+        skills=skills,
+        style_exemplars=exemplars,
+    )
+    logger.info(
+        "[MasterResume] state=bullet_refined instruction=%s split_count=%s",
+        payload.instruction[:40],
+        len(result.get("refined_bullets") or []),
+    )
+    return {"original_bullet": payload.bullet, **result}
+
+
+@app.post("/api/master-resume/coach-chat")
+def api_coach_master_resume(
+    payload: MasterCoachChatPayload,
+    session: Session = Depends(get_session),
+):
+    """Multi-turn conversational AI Resume Coach: drafts style-matched bullets and asks follow-up questions."""
+    profile = _get_or_init_profile(session)
+    exemplars = extract_style_exemplars(profile)
+    result = coach_master_resume_turn(
+        messages=[m.model_dump() for m in payload.messages],
+        target_section=payload.target_section,
+        current_draft=payload.current_draft,
+        existing_skills=list(profile.skills or []),
+        style_exemplars=exemplars,
+    )
+    bullets_count = len((result.get("updated_draft") or {}).get("bullets") or [])
+    logger.info(
+        "[MasterResume] state=coach_turn turns=%s target=%s bullets=%s questions=%s",
+        len(payload.messages),
+        payload.target_section,
+        bullets_count,
+        len(result.get("follow_up_questions") or []),
+    )
+    return result
+
+
+@app.post("/api/master-resume/review")
+def api_review_master_resume(
+    payload: MasterReviewPayload,
+    session: Session = Depends(get_session),
+):
+    """Audits the full Master Resume for timeline/date overlaps, summary alignment, skills, and style."""
+    profile = _get_or_init_profile(session)
+    sections = resolve_resume_sections(profile)
+    summary = payload.summary if payload.summary is not None else sections.get("summary", "")
+    skills = payload.skills if payload.skills is not None else list(profile.skills or [])
+    exp_blocks = (
+        [b.model_dump() for b in payload.experience_blocks]
+        if payload.experience_blocks is not None
+        else list(profile.experience_blocks or [])
+    )
+
+    det_issues = audit_master_resume_deterministic(exp_blocks, skills, summary)
+    review = review_master_resume_ai(
+        summary=summary,
+        skills=skills,
+        experience_blocks=exp_blocks,
+        deterministic_issues=det_issues,
+    )
+    logger.info(
+        "[MasterResume] state=reviewed profile_id=%s score=%s issues=%s",
+        profile.id,
+        review["overall_score"],
+        len(review["issues"]),
+    )
+    return review
+
+
+@app.post("/api/master-resume/intake-notes")
+def api_intake_master_notes(
+    payload: MasterIntakeNotesPayload,
+    session: Session = Depends(get_session),
+):
+    """Transforms rough career/project notes into a structured master resume draft block."""
+    profile = _get_or_init_profile(session)
+    exemplars = extract_style_exemplars(profile)
+    result = synthesize_notes_to_master_resume(
+        notes=payload.notes,
+        target_section=payload.target_section,
+        existing_skills=list(profile.skills or []),
+        style_exemplars=exemplars,
+    )
+    logger.info(
+        "[MasterResume] state=notes_synthesized target=%s suggested_skills=%s",
+        payload.target_section,
+        len(result.get("suggested_skills") or []),
+    )
+    return result
+
+
+@app.post("/api/master-resume/sync-from-text")
+def api_sync_master_from_text(
+    payload: MasterSyncTextPayload,
+    background_tasks: BackgroundTasks,
+    session: Session = Depends(get_session),
+):
+    """Parses raw master resume text into structured blocks and persists to UserProfile."""
+    profile = _get_or_init_profile(session)
+    source_text = (payload.raw_text or profile.master_resume_text or "").strip()
+    if len(source_text) < 20:
+        raise HTTPException(status_code=400, detail="Master resume text is too short to parse.")
+
+    parsed = parse_resume_to_structured_profile(source_text)
+    if parsed.get("experience_blocks"):
+        profile.experience_blocks = parsed["experience_blocks"]
+    if parsed.get("skills"):
+        profile.skills = deduplicate_skills(list(profile.skills or []) + list(parsed["skills"]))
+    if payload.raw_text:
+        profile.master_resume_text = source_text
+
+    # Re-resolve summary/education from text and sync categorized skills
+    sections = resolve_resume_sections(profile)
+    if profile.skills:
+        from resume_normalizer import normalize_skill_categories
+        sections["skill_categories"] = normalize_skill_categories(None, fallback_flat_skills=profile.skills)
+    profile.resume_sections = sections
+    session.add(profile)
+    session.commit()
+    session.refresh(profile)
+    if profile.skills:
+        background_tasks.add_task(_rescore_jobs_background, profile.skills)
+    logger.info(
+        "[MasterResume] state=synced_from_text profile_id=%s roles=%s skills=%s",
+        profile.id,
+        len(profile.experience_blocks or []),
+        len(profile.skills or []),
+    )
+    return serialize_master_resume(profile)
+
+
+@app.get("/api/master-resume/export")
+def export_master_resume(
+    format: str = "docx",
+    session: Session = Depends(get_session),
+):
+    """Exports the candidate's Master Resume as an ATS-safe DOCX or printable HTML (for PDF)."""
+    fmt = (format or "docx").strip().lower()
+    if fmt not in {"docx", "html"}:
+        raise HTTPException(status_code=400, detail="Unsupported export format. Use 'docx' or 'html'.")
+    profile = _get_or_init_profile(session)
+    if fmt == "docx":
+        docx_bytes = build_master_resume_docx(profile)
+        filename = master_export_filename(profile, "docx")
+        return Response(
+            content=docx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    return HTMLResponse(content=build_master_resume_print_html(profile), status_code=200)
+
+
+_ALLOWED_REBASE_EXTENSIONS = (".pdf", ".docx", ".doc", ".txt")
+_MAX_REBASE_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+async def _execute_rebase_from_file(
+    profile: UserProfile,
+    file: UploadFile,
+    background_tasks: BackgroundTasks,
+    session: Session,
+) -> Dict[str, Any]:
+    """Non-destructively rebases a profile from an original PDF/DOCX while preserving newer DB deltas."""
+    filename = (file.filename or "").strip()
+    if not filename.lower().endswith(_ALLOWED_REBASE_EXTENSIONS):
+        raise HTTPException(status_code=400, detail="Unsupported file type. Upload a PDF, DOCX, or TXT resume.")
+    content = await file.read()
+    if not content or len(content) > _MAX_REBASE_UPLOAD_BYTES:
+        raise HTTPException(status_code=400, detail="File is empty or exceeds the 10 MB size limit.")
+
+    from resume_rebase import (
+        apply_resume_update,
+        diff_db_against_base,
+        extract_document_with_links,
+        parse_initial_resume,
+    )
+
+    raw_text, extracted_links = extract_document_with_links(filename, content)
+    if len(raw_text) < 20:
+        raise HTTPException(status_code=400, detail="Could not extract enough text from the uploaded resume.")
+
+    base_resume = parse_initial_resume(raw_text, extracted_links=extracted_links)
+    current_db = serialize_master_resume(profile)
+    deltas = diff_db_against_base(current_db, base_resume)
+    merged, merge_summary = apply_resume_update(base_resume, deltas)
+
+    profile.base_snapshot = base_resume
+    # Preserve newer non-empty DB contact metadata (e.g., updated city/phone/email);
+    # only fill from base_resume when missing in DB.
+    if not (profile.full_name or "").strip() and merged.get("full_name"):
+        profile.full_name = merged["full_name"]
+    if not (profile.email or "").strip() and merged.get("email"):
+        profile.email = merged["email"]
+    if not (profile.phone or "").strip() and merged.get("phone"):
+        profile.phone = merged["phone"]
+    if not (profile.location or "").strip() and merged.get("location"):
+        profile.location = merged["location"]
+
+    for link in merged.get("links") or []:
+        lbl = str(link.get("label") or "").lower()
+        if "linkedin" in lbl:
+            profile.linkedin_url = link["url"]
+        elif "github" in lbl:
+            profile.github_url = link["url"]
+        elif "portfolio" in lbl:
+            profile.portfolio_url = link["url"]
+
+    profile.skills = merged["skills"]
+    profile.experience_blocks = merged["experience"]
+    sections = resolve_resume_sections(profile)
+    sections.update({
+        "headline": merged.get("headline") or "",
+        "links": merged.get("links") or [],
+        "summary": merged.get("summary") or sections.get("summary") or "",
+        "skill_categories": merged.get("skill_categories") or [],
+        "education": merged.get("education") or sections.get("education") or [],
+        "projects": merged.get("projects") or sections.get("projects") or [],
+        "certifications": merged.get("certifications") or sections.get("certifications") or [],
+        "languages": merged.get("languages") or [],
+    })
+    profile.resume_sections = sections
+    profile.master_resume_text = synthesize_master_resume_text(profile, sections)
+
+    session.add(profile)
+    session.commit()
+    session.refresh(profile)
+    if profile.skills:
+        background_tasks.add_task(_rescore_jobs_background, profile.skills)
+    logger.info(
+        "[MasterResume] state=rebased_from_file profile_id=%s filename=%s preserved_roles=%s restored_cats=%s",
+        profile.id,
+        filename,
+        len(merge_summary["preserved_roles"]),
+        merge_summary["restored_categories_count"],
+    )
+    return {
+        "resume": serialize_master_resume(profile),
+        "merge_summary": merge_summary,
+    }
+
+
+@app.post("/api/master-resume/rebase-from-file")
+async def rebase_master_resume_from_file(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    session: Session = Depends(get_session),
+):
+    """Non-destructively rebases the Master Resume from an uploaded original PDF/DOCX."""
+    profile = _get_or_init_profile(session)
+    return await _execute_rebase_from_file(profile, file, background_tasks, session)
+
+
+@app.post("/resume/{resume_id}/rebase-from-file")
+async def rebase_resume_by_id_from_file(
+    resume_id: int,
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    session: Session = Depends(get_session),
+):
+    """Non-destructively rebases a UserProfile by ID from an uploaded original PDF/DOCX."""
+    profile = session.get(UserProfile, resume_id)
+    if not profile:
+        raise HTTPException(status_code=404, detail=f"Resume profile {resume_id} not found")
+    return await _execute_rebase_from_file(profile, file, background_tasks, session)
 
 
 @app.post("/api/ai/cover-letter")
 def api_cover_letter(payload: CoverLetterPayload, session: Session = Depends(get_session)):
     """Generates an executive cover letter and recruiter outreach message."""
+    start_time = time.perf_counter()
     profile = session.exec(select(UserProfile)).first()
     if not profile:
+        logger.warning("[AI Cover Letter] User profile not found.")
         raise HTTPException(status_code=404, detail="Profile not found")
 
     title = payload.job_title
@@ -1074,7 +2133,8 @@ def api_cover_letter(payload: CoverLetterPayload, session: Session = Depends(get
             if not hiring_manager and job.hiring_manager:
                 hiring_manager = job.hiring_manager
 
-    return generate_cover_letter(
+    logger.info(f"[AI Cover Letter] Generating cover letter for '{title}' @ '{company}' (candidate='{profile.full_name}', tone='{payload.tone}', hm={bool(hiring_manager)})")
+    result = generate_cover_letter(
         user_profile=profile.model_dump(),
         job_title=title or "Software Engineer",
         company=company or "Company",
@@ -1082,24 +2142,39 @@ def api_cover_letter(payload: CoverLetterPayload, session: Session = Depends(get
         tone=payload.tone or "Confident & Professional",
         hiring_manager=hiring_manager
     )
+    duration_ms = (time.perf_counter() - start_time) * 1000.0
+    letter_words = len(result.get("cover_letter", "").split())
+    email_words = len(result.get("recruiter_dm", "").split())
+    logger.info(f"[AI Cover Letter] Completed in {duration_ms:.1f}ms: cover_letter={letter_words} words, recruiter_dm={email_words} words.")
+    return result
 
 
 @app.post("/api/ai/draft-answer")
 def api_draft_answer(payload: DraftAnswerPayload, session: Session = Depends(get_session)):
     """Drafts authentic responses to custom ATS application questions."""
+    start_time = time.perf_counter()
     profile = session.exec(select(UserProfile)).first()
     if not profile:
+        logger.warning("[AI Draft Answer] User profile not found.")
         raise HTTPException(status_code=404, detail="Profile not found")
-    return draft_ats_answer(
+
+    q_preview = (payload.question[:60] + "...") if len(payload.question) > 60 else payload.question
+    logger.info(f"[AI Draft Answer] Drafting answer for question: '{q_preview}' (ctx_len={len(payload.job_context or '')})")
+    result = draft_ats_answer(
         question=payload.question,
         job_context=payload.job_context or "",
         user_profile=profile.model_dump()
     )
+    duration_ms = (time.perf_counter() - start_time) * 1000.0
+    ans_words = len(result.get("answer", "").split())
+    logger.info(f"[AI Draft Answer] Completed in {duration_ms:.1f}ms: generated answer ({ans_words} words, confidence='{result.get('confidence_rating')}')")
+    return result
 
 
 @app.post("/api/ai/learning-roadmap")
 def api_learning_roadmap(payload: LearningRoadmapPayload, session: Session = Depends(get_session)):
     """Constructs a 14-day technical bridging roadmap for identified skill gaps."""
+    start_time = time.perf_counter()
     job_title = payload.job_title or "Software Engineer"
     company = ""
     raw_description = ""
@@ -1108,6 +2183,7 @@ def api_learning_roadmap(payload: LearningRoadmapPayload, session: Session = Dep
     if payload.job_id:
         job = session.get(Job, payload.job_id)
         if not job:
+            logger.warning(f"[AI Roadmap] Job with ID {payload.job_id} not found.")
             raise HTTPException(status_code=404, detail=f"Job with ID {payload.job_id} not found")
         job_title = job.title or job_title
         company = job.company or ""
@@ -1122,17 +2198,23 @@ def api_learning_roadmap(payload: LearningRoadmapPayload, session: Session = Dep
                 user_skills = profile.skills if profile else []
                 missing_skills = [s for s in intel.extracted_hard_skills if s not in user_skills]
     elif not missing_skills:
+        logger.warning("[AI Roadmap] Bad request: neither job_id nor missing_skills provided.")
         raise HTTPException(status_code=400, detail="Either 'job_id' or 'missing_skills' must be provided.")
 
     if not missing_skills:
         missing_skills = ["System Design", "Cloud Infrastructure"]
 
-    return generate_learning_roadmap(
+    logger.info(f"[AI Roadmap] Synthesizing 14-day roadmap for '{job_title}' @ '{company}' targeting gaps: {missing_skills}")
+    result = generate_learning_roadmap(
         missing_skills=missing_skills,
         job_title=job_title,
         company=company,
         raw_description=raw_description
     )
+    duration_ms = (time.perf_counter() - start_time) * 1000.0
+    topics_count = len(result.get("key_topics", []))
+    logger.info(f"[AI Roadmap] Completed in {duration_ms:.1f}ms: generated {topics_count} topic modules.")
+    return result
 
 
 # --- 4. CLIFF Academy / Mini-LMS Endpoints ---
@@ -1140,9 +2222,11 @@ def api_learning_roadmap(payload: LearningRoadmapPayload, session: Session = Dep
 @app.post("/api/lms/jobs/{job_id}/generate-track")
 def generate_lms_track(job_id: int, session: Session = Depends(get_session)):
     """Generates context-aware theoretical modules and scenario quizzes for a job's skill gaps."""
-    logger.info(f"[LMS Track] Synthesizing track for Job ID={job_id}")
+    start_time = time.perf_counter()
+    logger.info(f"[LMS Track] Synthesizing learning track for Job ID={job_id}...")
     job = session.get(Job, job_id)
     if not job:
+        logger.warning(f"[LMS Track] Job ID={job_id} not found.")
         raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
 
     intel = session.exec(select(JobIntelligence).where(JobIntelligence.job_id == job.id)).first()
@@ -1158,13 +2242,18 @@ def generate_lms_track(job_id: int, session: Session = Depends(get_session)):
         gaps = ["System Design", "Cloud Architecture"]
 
     target_gaps = gaps[:5]
+    logger.info(f"[LMS Track] Target gaps for '{job.title}' @ '{job.company}': {target_gaps}")
+
     existing_modules = session.exec(select(JobLearningModule).where(JobLearningModule.job_id == job.id)).all()
     existing_skill_map = {m.skill_gap.lower(): m for m in existing_modules}
 
+    new_created_count = 0
     for skill in target_gaps:
         if skill.lower() in existing_skill_map:
+            logger.debug(f"[LMS Track] Module for skill '{skill}' already exists for Job ID={job.id}. Skipping generation.")
             continue
 
+        logger.info(f"[LMS Track] Generating module for gap '{skill}'...")
         module_data = generate_job_learning_module(
             skill_gap=skill,
             job_title=job.title or "Software Engineer",
@@ -1188,9 +2277,13 @@ def generate_lms_track(job_id: int, session: Session = Depends(get_session)):
         session.add(mod)
         session.commit()
         session.refresh(mod)
+        new_created_count += 1
+        logger.info(f"[LMS Track] Created JobLearningModule ID={mod.id} ('{mod.module_title}', questions={len(mod.quiz_questions or [])})")
 
     modules = session.exec(select(JobLearningModule).where(JobLearningModule.job_id == job.id)).all()
     mastered_count = sum(1 for m in modules if m.status == "MASTERED")
+    duration_ms = (time.perf_counter() - start_time) * 1000.0
+    logger.info(f"[LMS Track] Track synthesis complete in {duration_ms:.1f}ms: total_modules={len(modules)} ({new_created_count} newly created, {mastered_count} mastered)")
     return {
         "job_id": job.id,
         "company": job.company,
@@ -1206,10 +2299,12 @@ def get_lms_modules(job_id: int, session: Session = Depends(get_session)):
     """Lists all LMS learning modules associated with a specific job."""
     job = session.get(Job, job_id)
     if not job:
+        logger.warning(f"[LMS Modules] Job ID={job_id} not found.")
         raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
 
     modules = session.exec(select(JobLearningModule).where(JobLearningModule.job_id == job.id)).all()
     mastered_count = sum(1 for m in modules if m.status == "MASTERED")
+    logger.info(f"[LMS Modules] Retrieved {len(modules)} learning modules for Job ID={job_id} ({mastered_count} mastered)")
     return {
         "job_id": job.id,
         "company": job.company,
@@ -1225,19 +2320,24 @@ def get_lms_module(module_id: int, session: Session = Depends(get_session)):
     """Retrieves full theoretical reading text and quiz questions for a module."""
     mod = session.get(JobLearningModule, module_id)
     if not mod:
+        logger.warning(f"[LMS Module] Module ID={module_id} not found.")
         raise HTTPException(status_code=404, detail=f"Module {module_id} not found")
+    logger.info(f"[LMS Module] Retrieved Module ID={module_id}: title='{mod.module_title}', skill='{mod.skill_gap}', status='{mod.status}', questions={len(mod.quiz_questions or [])}")
     return mod.model_dump()
 
 
 @app.post("/api/lms/modules/{module_id}/submit-quiz")
 def submit_lms_quiz(module_id: int, payload: QuizSubmissionPayload, session: Session = Depends(get_session)):
     """Evaluates candidate answers against situational dilemmas and returns detailed rationales."""
+    start_time = time.perf_counter()
     mod = session.get(JobLearningModule, module_id)
     if not mod:
+        logger.warning(f"[LMS Quiz] Module ID={module_id} not found.")
         raise HTTPException(status_code=404, detail=f"Module {module_id} not found")
 
     questions = mod.quiz_questions or []
     if not questions:
+        logger.warning(f"[LMS Quiz] Module ID={module_id} contains no quiz questions.")
         raise HTTPException(status_code=400, detail="Module has no quiz questions")
 
     correct_count = 0
@@ -1266,6 +2366,7 @@ def submit_lms_quiz(module_id: int, payload: QuizSubmissionPayload, session: Ses
     if mod.best_score is None or score > mod.best_score:
         mod.best_score = score
 
+    old_status = mod.status
     if passed:
         mod.status = "MASTERED"
         mod.completed_at = datetime.now(timezone.utc)
@@ -1277,7 +2378,8 @@ def submit_lms_quiz(module_id: int, payload: QuizSubmissionPayload, session: Ses
     session.commit()
     session.refresh(mod)
 
-    logger.info(f"[LMS Quiz] Module {module_id} evaluated: score={score}%, passed={passed}")
+    duration_ms = (time.perf_counter() - start_time) * 1000.0
+    logger.info(f"[LMS Quiz] Module {module_id} ('{mod.skill_gap}') quiz evaluated in {duration_ms:.1f}ms: score={score}% ({correct_count}/{len(questions)}), passed={passed}, status={old_status}->{mod.status}, attempt={mod.attempts_count}, best={mod.best_score}%")
     return {
         "module_id": mod.id,
         "score": score,
@@ -1292,20 +2394,25 @@ def submit_lms_quiz(module_id: int, payload: QuizSubmissionPayload, session: Ses
 @app.post("/api/lms/modules/{module_id}/graduate")
 def graduate_lms_skill(module_id: int, background_tasks: BackgroundTasks, session: Session = Depends(get_session)):
     """Graduates a mastered skill gap into the Master Candidate Profile and re-scores pipeline."""
+    start_time = time.perf_counter()
     mod = session.get(JobLearningModule, module_id)
     if not mod:
+        logger.warning(f"[LMS Graduate] Module ID={module_id} not found.")
         raise HTTPException(status_code=404, detail=f"Module {module_id} not found")
 
     profile = session.exec(select(UserProfile)).first()
     if not profile:
+        logger.warning("[LMS Graduate] Candidate profile not found.")
         raise HTTPException(status_code=404, detail="User profile not found")
 
     skill_to_add = mod.skill_gap.strip()
     current_skills = list(profile.skills or [])
+    newly_added = False
     if not any(s.lower() == skill_to_add.lower() for s in current_skills):
         current_skills.append(skill_to_add)
         profile.skills = current_skills
         session.add(profile)
+        newly_added = True
 
     mod.graduated_to_profile = True
     mod.updated_at = datetime.now(timezone.utc)
@@ -1314,7 +2421,8 @@ def graduate_lms_skill(module_id: int, background_tasks: BackgroundTasks, sessio
     session.refresh(profile)
 
     background_tasks.add_task(_rescore_jobs_background, profile.skills)
-    logger.info(f"[LMS Graduate] Skill '{skill_to_add}' graduated to profile. Pipeline re-scoring queued.")
+    duration_ms = (time.perf_counter() - start_time) * 1000.0
+    logger.info(f"[LMS Graduate] Skill '{skill_to_add}' graduated to profile in {duration_ms:.1f}ms (newly_added={newly_added}). Total candidate skills now: {len(profile.skills)}. Pipeline re-scoring queued.")
 
     return {
         "message": f"Successfully graduated '{skill_to_add}' to your Master Profile! Job re-scoring running in background.",

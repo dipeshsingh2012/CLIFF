@@ -10,9 +10,9 @@ import logging
 from pathlib import Path
 from typing import Generator
 from dotenv import load_dotenv
-from sqlalchemy import text
+from sqlalchemy import inspect as sa_inspect, text
 from sqlmodel import SQLModel, create_engine, Session, select
-from models import UserProfile, Job, JobIntelligence, ResumeUploadTask, JobLearningModule
+from models import UserProfile, Job, JobIntelligence, ResumeUploadTask, JobLearningModule, TailoredResume
 
 # Load backend/.env if present
 load_dotenv(Path(__file__).resolve().parent / ".env")
@@ -69,25 +69,80 @@ else:
 engine = create_engine(DATABASE_URL, **engine_args)
 
 
+def _ensure_userprofile_columns() -> None:
+    """Idempotently adds new optional JSON columns to userprofile on existing DBs."""
+    try:
+        inspector = sa_inspect(engine)
+        if not inspector.has_table("userprofile"):
+            return
+        existing_cols = {col["name"] for col in inspector.get_columns("userprofile")}
+        dialect = engine.dialect.name
+        for col_name in ("resume_sections", "base_snapshot"):
+            if col_name in existing_cols:
+                continue
+            with engine.begin() as conn:
+                if dialect == "postgresql":
+                    conn.execute(
+                        text(f"ALTER TABLE userprofile ADD COLUMN IF NOT EXISTS {col_name} JSONB DEFAULT '{{}}'::jsonb;")
+                    )
+                else:
+                    conn.execute(
+                        text(f"ALTER TABLE userprofile ADD COLUMN {col_name} TEXT DEFAULT '{{}}';")
+                    )
+            logger.info("[Database] state=migrated table=userprofile added_column=%s dialect=%s", col_name, dialect)
+    except Exception as exc:
+        logger.warning("[Database] state=migration_check_skipped table=userprofile error=%s", exc)
+
+
+def _ensure_tailored_resume_columns() -> None:
+    """Idempotently adds optional skill_categories JSON column to tailoredresume."""
+    try:
+        inspector = sa_inspect(engine)
+        if not inspector.has_table("tailoredresume"):
+            return
+        existing_cols = {col["name"] for col in inspector.get_columns("tailoredresume")}
+        if "skill_categories" in existing_cols:
+            return
+        dialect = engine.dialect.name
+        with engine.begin() as conn:
+            if dialect == "postgresql":
+                conn.execute(
+                    text("ALTER TABLE tailoredresume ADD COLUMN IF NOT EXISTS skill_categories JSONB DEFAULT '[]'::jsonb;")
+                )
+            else:
+                conn.execute(
+                    text("ALTER TABLE tailoredresume ADD COLUMN skill_categories TEXT DEFAULT '[]';")
+                )
+        logger.info("[Database] state=migrated table=tailoredresume added_column=skill_categories dialect=%s", dialect)
+    except Exception as exc:
+        logger.warning("[Database] state=migration_check_skipped table=tailoredresume error=%s", exc)
+
+
 def create_db_and_tables():
     """Initializes database schema and ensures default user profile exists.
     
     Safe to execute on every application cold-start (idempotent).
     """
+    logger.info(f"[Database] Verifying database schema on dialect='{engine.dialect.name}', driver='{engine.driver}'...")
     try:
         # Enable pgvector if permissions allow; gracefully continue if uninstalled
         try:
             with engine.connect() as conn:
                 conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
                 conn.commit()
+                logger.info("[Database] pgvector extension verified / enabled.")
         except Exception as ve:
-            logger.debug(f"pgvector extension check note: {ve}")
+            logger.debug(f"[Database] pgvector extension check note: {ve}")
 
+        table_names = list(SQLModel.metadata.tables.keys())
+        logger.info(f"[Database] Creating / validating {len(table_names)} tables in metadata: {table_names}")
         SQLModel.metadata.create_all(engine)
+        _ensure_userprofile_columns()
+        _ensure_tailored_resume_columns()
         seed_default_profile_if_empty()
-        logger.info("Database schema and tables verified successfully.")
+        logger.info("[Database] Database schema and tables verified successfully.")
     except Exception as e:
-        logger.error(f"Error during database initialization: {e}", exc_info=True)
+        logger.error(f"[Database] Error during database initialization: {e}", exc_info=True)
 
 
 def get_session() -> Generator[Session, None, None]:
@@ -101,6 +156,7 @@ def seed_default_profile_if_empty():
     with Session(engine) as session:
         existing = session.exec(select(UserProfile)).first()
         if existing:
+            logger.info(f"[Database] Default profile check: found profile '{existing.full_name}' (ID: {existing.id}, {len(existing.skills or [])} skills). Seeding skipped.")
             return
 
         logger.info("[Database] No UserProfile found. Seeding default Alex Rivera candidate profile.")
@@ -197,4 +253,5 @@ B.S. in Computer Science | University of California, Berkeley | 2015 - 2019
         )
         session.add(default_profile)
         session.commit()
-        logger.info("[Database] Default candidate profile successfully seeded.")
+        session.refresh(default_profile)
+        logger.info(f"[Database] Default candidate profile successfully seeded: ID={default_profile.id}, name='{default_profile.full_name}', email='{default_profile.email}', skills_count={len(default_profile.skills)}, exp_blocks_count={len(default_profile.experience_blocks)}.")
