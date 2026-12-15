@@ -19,9 +19,9 @@ CLIFF/
 │   ├── main.py              # FastAPI endpoints, CORS, job ingestion, lifecycle
 │   ├── models.py            # SQLModel database schemas (UserProfile, Job, JobIntelligence)
 │   ├── database.py          # SQLite engine, session factory, default profile seeder
-│   ├── ai_engine.py         # Multi-provider LLM engine (Gemini, OpenAI, Heuristic fallback)
+│   ├── ai_engine.py         # Vertex AI Gemini engine (Gemini 3 Flash / 3.1 Pro + Heuristic fallback)
 │   ├── requirements.txt     # Python dependencies
-│   └── .env.example         # Optional API keys for live Gemini or OpenAI
+│   └── .env.example         # GCP / Vertex AI Gemini configuration template
 ├── frontend/
 │   ├── src/
 │   │   ├── api.js           # Centralized API service
@@ -120,18 +120,27 @@ npm run dev
 - Queries `GET /api/jobs/active-urls` from FastAPI and silently inspects active Workday tabs using your authenticated browser cookies.
 - When an application status change is detected (e.g. `Applied` $\rightarrow$ `Interviewing`), it immediately updates the status in FastAPI via `PUT /api/jobs/{id}/status`.
 
+### 6. Copilot-Style In-App Browser & URL Auto-Extractor
+- **Integrated Browser Tab**: Open and navigate any career page, documentation, or job portal directly inside the CLIFF dashboard.
+- **Framing Protection Bypass & Clean Reader Mode**: Automatically bypasses `X-Frame-Options` and CSP headers via the `/api/proxy` backend with dynamic `<base>` asset rewriting, or switch into distraction-free typography Reader View.
+- **One-Click URL Auto-Extractor**: Paste any job posting URL into the Ingest modal or In-App Browser to automatically strip DOM clutter, extract structured title/company/location, and run AI intelligence analysis in one step.
+
 ---
 
 ## 🔑 AI Engine Configuration (Optional)
 
 CLIFF features a built-in **deterministic & heuristic NLP engine** that works 100% out of the box with zero external API keys.
 
-To enable live LLM synthesis via Google Gemini or OpenAI:
+To enable live LLM synthesis via Google Vertex AI / Gemini:
 1. Edit `backend/.env`:
    ```ini
+   USE_VERTEX_AI=true
+   GCP_PROJECT_ID=your_gcp_project_id
+   GCP_REGION=global
+   GEMINI_MODEL=gemini-3-flash
+   GEMINI_PRO_MODEL=gemini-3.1-pro
+   # Or for local API-key mode (set USE_VERTEX_AI=false):
    GEMINI_API_KEY=your_gemini_api_key_here
-   # OR
-   OPENAI_API_KEY=your_openai_api_key_here
    ```
-2. Restart the backend. CLIFF will automatically use Gemini or OpenAI for all extraction, tailoring, and drafting requests.
+2. Restart the backend. CLIFF will automatically use Gemini for all extraction, coaching, tailoring, and auditing requests.
 

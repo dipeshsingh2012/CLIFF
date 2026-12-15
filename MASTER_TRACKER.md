@@ -112,10 +112,10 @@ flowchart TD
 - [ ] **P4.4**: Visual Gap Analysis radar/breakdown inside [`JobDetailModal.jsx`](file:///home/dipes/projects/CLIFF/frontend/src/components/JobDetailModal.jsx).
 
 ### Phase 5: Grounded Resume & Pitch Tailoring
-- [ ] **P5.1**: Algorithm to score and select candidate experience bullets matching parsed job requirements.
-- [ ] **P5.2**: Keyword vocabulary alignment preserving strictly factual claims.
+- [x] **P5.1**: Grounded resume tailoring anchored to `UserProfile.experience_blocks` with persisted per-job versions (`TailoredResume`) and original-vs.-tailored diffing.
+- [x] **P5.2**: Keyword vocabulary alignment preserving strictly factual claims, live before/after ATS re-scoring, inline editing, and per-bullet AI refinement.
 - [ ] **P5.3**: Recruiter InMail & Cold DM personalization leveraging extracted hiring manager details.
-- [ ] **P5.4**: Clean PDF resume export via Typst / HTML-to-PDF template.
+- [x] **P5.4**: Clean ATS-safe DOCX (`python-docx`) and 1-page Print/PDF HTML resume export (`GET /api/resumes/{id}/export`).
 
 ### Phase 6: Browser Auto-Apply Copilot
 - [ ] **P6.1**: DOM form field detector for Workday, Greenhouse, Lever, and Ashby.
@@ -253,3 +253,8 @@ flowchart TD
      - Added `psycopg2-binary>=2.9.9` to [`backend/requirements.txt`](file:///home/dipes/projects/CLIFF/backend/requirements.txt).
      - Enhanced [`backend/database.py`](file:///home/dipes/projects/CLIFF/backend/database.py) to automatically connect to Cloud SQL PostgreSQL via `/cloudsql/<INSTANCE_CONNECTION_NAME>` Unix socket with connection pool pre-pinging and recycling, while keeping offline SQLite fallback.
      - Hardened [`backend/main.py`](file:///home/dipes/projects/CLIFF/backend/main.py) lifespan with try/except guards so startup never crashes unhandled.
+7. **Copilot-Style Integrated In-App Browser & URL Page Parser**:
+   - *Feature*: Autonomous in-app browsing and one-click URL extraction for CLIFF.
+   - *Backend*: Built [`backend/scraper.py`](file:///home/dipes/projects/CLIFF/backend/scraper.py) with `lxml.html` DOM cleaner, specialized ATS heuristic selectors (LinkedIn, Greenhouse, Lever, Ashby, Workday), and markdown converter. Added `POST /api/jobs/from-url` and reverse proxy `GET /api/proxy` supporting live framing bypass (`<base>` injection, CSP stripping) and clean distraction-free Reader View.
+   - *Frontend*: Implemented [`frontend/src/components/InAppBrowser.jsx`](file:///home/dipes/projects/CLIFF/frontend/src/components/InAppBrowser.jsx) with live/reader toggle, address bar navigation, and one-click AI analysis. Embedded browser into [`Navbar.jsx`](file:///home/dipes/projects/CLIFF/frontend/src/components/Navbar.jsx) (as dedicated tab), [`JobDetailModal.jsx`](file:///home/dipes/projects/CLIFF/frontend/src/components/JobDetailModal.jsx) (in-modal toggle), and added instant URL auto-extraction to [`AddJobModal.jsx`](file:///home/dipes/projects/CLIFF/frontend/src/components/AddJobModal.jsx).
+   - *Tests*: Added unit test suite in [`tests/test_api.py`](file:///home/dipes/projects/CLIFF/tests/test_api.py) verifying URL validation, structured extraction, database persistence, and reader proxy rendering.
