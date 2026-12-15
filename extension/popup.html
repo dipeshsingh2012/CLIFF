@@ -196,31 +196,36 @@
       <button id="btn-scrape" class="btn btn-primary">
         <span>⚡ Ingest Job to CLIFF</span>
       </button>
-
-      <div id="job-preview">
-        <div id="preview-title" class="preview-title"></div>
-        <div id="preview-company" class="preview-company"></div>
-      </div>
     </div>
 
-    <!-- ATS Autofill action -->
+    <!-- ATS Ingest & Autofill actions -->
     <div id="ats-section" style="display: none;">
       <p style="font-size: 11px; color: #94a3b8; margin-bottom: 8px;">
-        Candidate application form detected. Click below to inject your master profile.
+        ATS job / application detected. Import into CLIFF or autofill your profile.
       </p>
-      <button id="btn-autofill" class="btn btn-primary">
-        <span>⚡ Autofill Form Fields</span>
-      </button>
+      <div style="display: flex; flex-direction: column; gap: 8px;">
+        <button id="btn-scrape-ats" class="btn btn-primary">
+          <span>⚡ Ingest Job to CLIFF</span>
+        </button>
+        <button id="btn-autofill" class="btn btn-secondary">
+          <span>✨ Autofill Form Fields</span>
+        </button>
+      </div>
     </div>
 
     <!-- Generic Page action -->
     <div id="generic-section">
       <p style="font-size: 11px; color: #94a3b8; margin-bottom: 8px;">
-        Navigate to any LinkedIn job or ATS application form (Greenhouse, Lever, Workday) to trigger automated workflows.
+        Navigate to any LinkedIn job or ATS application form (Ashby, Greenhouse, Lever, Workday) to trigger automated workflows.
       </p>
       <button id="btn-scrape-generic" class="btn btn-secondary">
         <span>Scan Page for Job Details</span>
       </button>
+    </div>
+
+    <div id="job-preview">
+      <div id="preview-title" class="preview-title"></div>
+      <div id="preview-company" class="preview-company"></div>
     </div>
   </div>
 

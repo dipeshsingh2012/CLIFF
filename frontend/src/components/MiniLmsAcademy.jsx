@@ -23,10 +23,28 @@ import {
   graduateLmsSkill
 } from "../api";
 
-export default function MiniLmsAcademy({ job, onSkillGraduated }) {
+export default function MiniLmsAcademy({ job, routeParams = null, onUpdateParams = null, onSkillGraduated }) {
   const [modules, setModules] = useState([]);
-  const [activeModuleId, setActiveModuleId] = useState(null);
-  const [activeTab, setActiveTab] = useState("reading"); // "reading" | "quiz"
+  const urlModuleId = Number(routeParams?.get("module")) || null;
+  const urlTab = routeParams?.get("lmsTab") === "quiz" ? "quiz" : "reading";
+
+  const [localModuleId, setLocalModuleId] = useState(urlModuleId);
+  const [localTab, setLocalTab] = useState(urlTab);
+  const activeModuleId = onUpdateParams ? (urlModuleId ?? localModuleId) : localModuleId;
+  const activeTab = onUpdateParams ? urlTab : localTab;
+
+  const setActiveModuleId = (nextId, pushHistory = false) => {
+    setLocalModuleId(nextId);
+    if (onUpdateParams) {
+      onUpdateParams({ module: nextId || null }, { replace: !pushHistory });
+    }
+  };
+  const setActiveTab = (nextTab) => {
+    setLocalTab(nextTab);
+    if (onUpdateParams) {
+      onUpdateParams({ lmsTab: nextTab === "reading" ? null : nextTab }, { replace: true });
+    }
+  };
   const [isLoading, setIsLoading] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
 
@@ -52,9 +70,10 @@ export default function MiniLmsAcademy({ job, onSkillGraduated }) {
       const mods = data.modules || [];
       setModules(mods);
       if (mods.length > 0) {
-        setActiveModuleId(mods[0].id);
+        const preferred = urlModuleId && mods.some((m) => m.id === urlModuleId) ? urlModuleId : mods[0].id;
+        setActiveModuleId(preferred, false);
       } else {
-        setActiveModuleId(null);
+        setActiveModuleId(null, false);
       }
       setSelectedAnswers({});
       setQuizResult(null);
@@ -354,7 +373,7 @@ export default function MiniLmsAcademy({ job, onSkillGraduated }) {
                   <button
                     key={m.id}
                     onClick={() => {
-                      setActiveModuleId(m.id);
+                      setActiveModuleId(m.id, true);
                       setSelectedAnswers({});
                       setQuizResult(null);
                     }}

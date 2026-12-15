@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState } from "react";
 import { 
   Sparkles, 
   FileText, 
@@ -7,58 +7,48 @@ import {
   Copy, 
   Check, 
   RefreshCw, 
-  Building2, 
   Send,
-  Lightbulb,
   CheckCircle2,
-  ExternalLink,
-  Sliders,
-  ArrowRight
+  Sliders
 } from "lucide-react";
-import { tailorResume, generateCoverLetter, generateLearningRoadmap } from "../api";
+import { generateCoverLetter } from "../api";
 import MiniLmsAcademy from "./MiniLmsAcademy";
+import ResumeBuilderPanel from "./ResumeBuilderPanel";
 
-export default function StudioView({ jobs, selectedJobId, onSelectJobId, initialTab = "resume", onSkillGraduated }) {
-  const [activeSubTab, setActiveSubTab] = useState(initialTab);
+export default function StudioView({
+  jobs,
+  selectedJobId,
+  activeSubTab: controlledSubTab = "resume",
+  routeParams = null,
+  onSelectJobId,
+  onChangeSubTab = null,
+  onUpdateParams = null,
+  onSkillGraduated,
+}) {
+  const [localSubTab, setLocalSubTab] = useState(controlledSubTab);
+  const activeSubTab = onChangeSubTab ? controlledSubTab : localSubTab;
+  const setActiveSubTab = (next) => {
+    if (onChangeSubTab) onChangeSubTab(next);
+    else setLocalSubTab(next);
+  };
 
-  const [selectedJob, setSelectedJob] = useState(null);
-
-  // Resume State
-  const [resumeData, setResumeData] = useState(null);
-  const [isTailoringResume, setIsTailoringResume] = useState(false);
+  const selectedJob = jobs.find((j) => j.id === selectedJobId) || jobs[0] || null;
 
   // Cover Letter State
   const [coverLetterData, setCoverLetterData] = useState(null);
+  const [coverLetterJobId, setCoverLetterJobId] = useState(null);
   const [isGeneratingCoverLetter, setIsGeneratingCoverLetter] = useState(false);
-  const [tone, setTone] = useState("Confident & Professional");
-
-  // Learning Roadmap State
-  const [roadmapData, setRoadmapData] = useState(null);
-  const [isGeneratingRoadmap, setIsGeneratingRoadmap] = useState(false);
+  const [localTone, setLocalTone] = useState("Confident & Professional");
+  const tone = routeParams?.get("tone") || localTone;
+  const setTone = (nextTone) => {
+    setLocalTone(nextTone);
+    if (onUpdateParams) onUpdateParams({ tone: nextTone }, { replace: true });
+  };
 
   // Copy feedback states
   const [copiedKey, setCopiedKey] = useState(null);
 
-  useEffect(() => {
-    if (jobs.length > 0) {
-      const current = jobs.find(j => j.id === selectedJobId) || jobs[0];
-      setSelectedJob(current);
-    }
-  }, [jobs, selectedJobId]);
-
-  // Handle generating tailored resume
-  const handleTailorResume = async (jobToTailor = selectedJob) => {
-    if (!jobToTailor) return;
-    setIsTailoringResume(true);
-    try {
-      const data = await tailorResume({ job_id: jobToTailor.id });
-      setResumeData(data);
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setIsTailoringResume(false);
-    }
-  };
+  const visibleCoverLetter = coverLetterJobId === selectedJob?.id ? coverLetterData : null;
 
   // Handle generating cover letter
   const handleGenerateCoverLetter = async (jobTarget = selectedJob, currentTone = tone) => {
@@ -67,24 +57,11 @@ export default function StudioView({ jobs, selectedJobId, onSelectJobId, initial
     try {
       const data = await generateCoverLetter({ job_id: jobTarget.id, tone: currentTone });
       setCoverLetterData(data);
+      setCoverLetterJobId(jobTarget.id);
     } catch (err) {
       console.error(err);
     } finally {
       setIsGeneratingCoverLetter(false);
-    }
-  };
-
-  // Handle generating learning roadmap
-  const handleGenerateRoadmap = async (jobTarget = selectedJob) => {
-    if (!jobTarget) return;
-    setIsGeneratingRoadmap(true);
-    try {
-      const data = await generateLearningRoadmap(jobTarget.id);
-      setRoadmapData(data);
-    } catch (err) {
-      console.error("Roadmap generation error:", err);
-    } finally {
-      setIsGeneratingRoadmap(false);
     }
   };
 
@@ -93,15 +70,6 @@ export default function StudioView({ jobs, selectedJobId, onSelectJobId, initial
     setCopiedKey(key);
     setTimeout(() => setCopiedKey(null), 2000);
   };
-
-  // Auto-load on job switch if empty
-  useEffect(() => {
-    if (selectedJob) {
-      setResumeData(null);
-      setCoverLetterData(null);
-      setRoadmapData(null);
-    }
-  }, [selectedJob?.id]);
 
   if (!selectedJob) {
     return (
@@ -129,8 +97,6 @@ export default function StudioView({ jobs, selectedJobId, onSelectJobId, initial
             onChange={(e) => {
               const newId = Number(e.target.value);
               onSelectJobId(newId);
-              const found = jobs.find(j => j.id === newId);
-              setSelectedJob(found);
             }}
             className="bg-[#FAF8F5] border border-stone-300 rounded-xl px-3 py-1.5 text-sm font-medium text-stone-900 focus:outline-none focus:border-[#C25E38]"
           >
@@ -183,144 +149,8 @@ export default function StudioView({ jobs, selectedJobId, onSelectJobId, initial
 
       </div>
 
-      {/* Sub-Tab 1: Tailored Resume */}
-      {activeSubTab === "resume" && (
-        <div className="space-y-6">
-          {!resumeData && !isTailoringResume && (
-            <div className="bg-[#FAF8F5] border border-dashed border-stone-300 rounded-2xl p-12 text-center max-w-xl mx-auto space-y-4">
-              <Sparkles className="w-10 h-10 text-[#C25E38] mx-auto" />
-              <h3 className="text-base font-bold text-stone-900">AI Resume Tailoring Engine</h3>
-              <p className="text-xs text-stone-600 leading-relaxed">
-                CLIFF will analyze your master resume against "{selectedJob.title}" at {selectedJob.company}, rewording achievements with quantifiable STAR bullets and emphasizing matched technical proficiencies.
-              </p>
-              <button
-                onClick={() => handleTailorResume()}
-                className="bg-[#C25E38] hover:bg-[#B34B22] text-white font-bold text-xs px-5 py-2.5 rounded-xl shadow-xs transition-all active:scale-95 inline-flex items-center space-x-2"
-              >
-                <Sparkles className="w-4 h-4 fill-white" />
-                <span>Generate Tailored Resume Bullets</span>
-              </button>
-            </div>
-          )}
-
-          {isTailoringResume && (
-            <div className="bg-white border border-stone-200 rounded-2xl p-12 text-center max-w-md mx-auto space-y-3 shadow-xs">
-              <RefreshCw className="w-8 h-8 text-[#C25E38] mx-auto animate-spin" />
-              <h4 className="text-sm font-semibold text-stone-900">Synthesizing Tailored Profile...</h4>
-              <p className="text-xs text-stone-500">Mapping master achievements to {selectedJob.company}'s requirements</p>
-            </div>
-          )}
-
-          {resumeData && (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-              
-              {/* Left Column: Tailored Summary & Experience (8 cols) */}
-              <div className="lg:col-span-8 space-y-6">
-                
-                {/* Tailored Professional Summary */}
-                <div className="bg-white border border-stone-200 rounded-2xl p-5 space-y-3 shadow-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold uppercase tracking-wider text-[#C25E38] flex items-center gap-1.5">
-                      <Sparkles className="w-3.5 h-3.5" />
-                      Tailored Executive Summary
-                    </span>
-                    <button
-                      onClick={() => handleCopy(resumeData.tailored_summary, "summary")}
-                      className="text-xs flex items-center space-x-1 text-stone-600 hover:text-stone-900 bg-stone-100 hover:bg-stone-200 border border-stone-200 px-2.5 py-1 rounded-md transition-colors"
-                    >
-                      {copiedKey === "summary" ? <Check className="w-3.5 h-3.5 text-[#2C6E49]" /> : <Copy className="w-3.5 h-3.5" />}
-                      <span>{copiedKey === "summary" ? "Copied" : "Copy"}</span>
-                    </button>
-                  </div>
-                  <p className="text-sm text-stone-800 leading-relaxed bg-[#FAF8F5] p-4 rounded-xl border border-stone-200">
-                    {resumeData.tailored_summary}
-                  </p>
-                </div>
-
-                {/* Tailored Experience Bullets */}
-                <div className="bg-white border border-stone-200 rounded-2xl p-5 space-y-5 shadow-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold uppercase tracking-wider text-[#C25E38] flex items-center gap-1.5">
-                      <FileText className="w-3.5 h-3.5" />
-                      Role-Targeted Impact Bullets
-                    </span>
-                    <button
-                      onClick={() => {
-                        const allBullets = resumeData.tailored_experience?.map(e => `${e.role}\n` + e.bullets.map(b => `• ${b}`).join("\n")).join("\n\n") || "";
-                        handleCopy(allBullets, "all_bullets");
-                      }}
-                      className="text-xs flex items-center space-x-1 text-stone-600 hover:text-stone-900 bg-stone-100 hover:bg-stone-200 border border-stone-200 px-2.5 py-1 rounded-md transition-colors"
-                    >
-                      {copiedKey === "all_bullets" ? <Check className="w-3.5 h-3.5 text-[#2C6E49]" /> : <Copy className="w-3.5 h-3.5" />}
-                      <span>{copiedKey === "all_bullets" ? "Copied All" : "Copy All Bullets"}</span>
-                    </button>
-                  </div>
-
-                  <div className="space-y-4">
-                    {resumeData.tailored_experience?.map((exp, idx) => (
-                      <div key={idx} className="bg-[#FAF8F5] border border-stone-200 rounded-xl p-4 space-y-2.5">
-                        <h4 className="text-sm font-bold text-stone-900">{exp.role}</h4>
-                        <ul className="space-y-2">
-                          {exp.bullets.map((b, bIdx) => (
-                            <li key={bIdx} className="text-xs text-stone-700 leading-relaxed flex items-start space-x-2">
-                              <span className="text-[#C25E38] font-bold text-sm leading-none mt-0.5">•</span>
-                              <span>{b}</span>
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-              </div>
-
-              {/* Right Column: Skills to Highlight & Interview Pitch Strategy (4 cols) */}
-              <div className="lg:col-span-4 space-y-6">
-                
-                {/* Skills To Feature */}
-                <div className="bg-white border border-stone-200 rounded-2xl p-5 space-y-3 shadow-xs">
-                  <h4 className="text-xs font-bold uppercase tracking-wider text-stone-500">
-                    Priority Skills for ATS Filtering
-                  </h4>
-                  <div className="flex flex-wrap gap-1.5">
-                    {resumeData.highlighted_skills?.map((sk, idx) => (
-                      <span
-                        key={idx}
-                        className="text-xs bg-[#FDF4EF] text-[#C25E38] border border-[#F2D7C9] px-2.5 py-1 rounded-lg font-medium"
-                      >
-                        {sk}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Strategy Notes */}
-                <div className="bg-white border border-stone-200 rounded-2xl p-5 space-y-3 shadow-xs">
-                  <h4 className="text-xs font-bold uppercase tracking-wider text-amber-700 flex items-center gap-1.5">
-                    <Lightbulb className="w-3.5 h-3.5" />
-                    Interview Pitch Strategy
-                  </h4>
-                  <p className="text-xs text-stone-700 leading-relaxed bg-[#FAF8F5] p-3.5 rounded-xl border border-stone-200">
-                    {resumeData.match_strategy_notes}
-                  </p>
-                </div>
-
-                {/* Re-generate button */}
-                <button
-                  onClick={() => handleTailorResume()}
-                  className="w-full flex items-center justify-center space-x-2 bg-stone-100 hover:bg-stone-200 text-stone-700 hover:text-stone-900 text-xs font-medium py-2 rounded-xl border border-stone-200 transition-colors"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Re-Generate Tailored Resume</span>
-                </button>
-
-              </div>
-
-            </div>
-          )}
-        </div>
-      )}
+      {/* Sub-Tab 1: Grounded Resume Builder */}
+      {activeSubTab === "resume" && <ResumeBuilderPanel job={selectedJob} />}
 
       {/* Sub-Tab 2: Cover Letter & Outreach */}
       {activeSubTab === "cover_letter" && (
@@ -337,7 +167,7 @@ export default function StudioView({ jobs, selectedJobId, onSelectJobId, initial
                     key={t}
                     onClick={() => {
                       setTone(t);
-                      if (coverLetterData) handleGenerateCoverLetter(selectedJob, t);
+                      if (visibleCoverLetter) handleGenerateCoverLetter(selectedJob, t);
                     }}
                     className={`text-xs px-3 py-1.5 rounded-lg transition-all font-medium ${
                       tone === t
@@ -361,7 +191,7 @@ export default function StudioView({ jobs, selectedJobId, onSelectJobId, initial
             </button>
           </div>
 
-          {!coverLetterData && !isGeneratingCoverLetter && (
+          {!visibleCoverLetter && !isGeneratingCoverLetter && (
             <div className="bg-[#FAF8F5] border border-dashed border-stone-300 rounded-2xl p-12 text-center max-w-xl mx-auto space-y-3">
               <Mail className="w-10 h-10 text-[#C25E38] mx-auto" />
               <h3 className="text-base font-bold text-stone-900">Cover Letter & Recruiter Outreach Generator</h3>
@@ -379,7 +209,7 @@ export default function StudioView({ jobs, selectedJobId, onSelectJobId, initial
             </div>
           )}
 
-          {coverLetterData && (
+          {visibleCoverLetter && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
               
               {/* Full Cover Letter (8 cols) */}
@@ -467,6 +297,8 @@ export default function StudioView({ jobs, selectedJobId, onSelectJobId, initial
       {activeSubTab === "roadmap" && (
         <MiniLmsAcademy 
           job={selectedJob} 
+          routeParams={routeParams}
+          onUpdateParams={onUpdateParams}
           onSkillGraduated={onSkillGraduated} 
         />
       )}

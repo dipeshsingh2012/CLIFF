@@ -40,7 +40,12 @@
   "content_scripts": [
     {
       "matches": [
-        "*://*.linkedin.com/*"
+        "*://*.linkedin.com/*",
+        "*://*.ashbyhq.com/*",
+        "*://*.greenhouse.io/*",
+        "*://*.lever.co/*",
+        "*://*.myworkdayjobs.com/*",
+        "*://*.myworkday.com/*"
       ],
       "js": ["content-scraper.js"],
       "run_at": "document_idle"

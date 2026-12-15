@@ -30,15 +30,37 @@ const COLUMNS = [
 ];
 
 export default function KanbanBoard({ 
-  jobs, 
+  jobs,
+  searchTerm: controlledSearch = "",
+  minScore: controlledMinScore = 0,
+  modeFilter: controlledMode = "ALL",
+  onChangeFilters = null,
   onSelectJob, 
   onUpdateStatus, 
   onDeleteJob, 
   onOpenStudio 
 }) {
-  const [searchTerm, setSearchTerm] = useState("");
-  const [minScore, setMinScore] = useState(0);
-  const [modeFilter, setModeFilter] = useState("ALL");
+  const [localSearch, setLocalSearch] = useState(controlledSearch);
+  const [localMinScore, setLocalMinScore] = useState(controlledMinScore);
+  const [localMode, setLocalMode] = useState(controlledMode);
+
+  const searchTerm = onChangeFilters ? controlledSearch : localSearch;
+  const minScore = onChangeFilters ? controlledMinScore : localMinScore;
+  const modeFilter = onChangeFilters ? controlledMode : localMode;
+
+  const setSearchTerm = (val) => {
+    if (onChangeFilters) onChangeFilters({ q: val || null });
+    else setLocalSearch(val);
+  };
+  const setMinScore = (val) => {
+    const num = Number(val) || 0;
+    if (onChangeFilters) onChangeFilters({ minScore: num > 0 ? num : null });
+    else setLocalMinScore(num);
+  };
+  const setModeFilter = (val) => {
+    if (onChangeFilters) onChangeFilters({ mode: val === "ALL" ? null : val });
+    else setLocalMode(val);
+  };
 
   // Filter jobs
   const filteredJobs = jobs.filter(job => {

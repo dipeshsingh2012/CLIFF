@@ -164,8 +164,72 @@ class APITestCase(unittest.TestCase):
         res_del = self.client.delete(f"/api/jobs/{job_id}")
         self.assertEqual(res_del.status_code, 200)
 
+    def test_jobs_from_url_validation(self):
+        # Missing or invalid scheme
+        res = self.client.post("/api/jobs/from-url", json={"url": "not-a-url"})
+        self.assertEqual(res.status_code, 400)
+
+    def test_jobs_from_url_success(self):
+        from unittest.mock import patch, AsyncMock
+        mock_scraped = {
+            "url": "https://careers.google.com/jobs/results/12345",
+            "title": "Staff Reliability Engineer",
+            "company": "Google",
+            "location": "Mountain View, CA",
+            "markdown_description": "We are seeking a Staff Reliability Engineer to oversee large-scale distributed Kubernetes clusters.\n\nRequirements:\n- Python and Go\n- Distributed Systems\n- Kubernetes",
+            "raw_title": "Staff Reliability Engineer - Google",
+            "source": "URL Scraper"
+        }
+        with patch("main.fetch_and_parse_url", new=AsyncMock(return_value=mock_scraped)):
+            res = self.client.post("/api/jobs/from-url", json={"url": "https://careers.google.com/jobs/results/12345", "auto_save": True})
+            self.assertEqual(res.status_code, 200)
+            data = res.json()
+            self.assertTrue(data["success"])
+            self.assertEqual(data["scraped"]["company"], "Google")
+            self.assertEqual(data["scraped"]["title"], "Staff Reliability Engineer")
+            self.assertIn("job", data)
+            self.assertIsNotNone(data["job"])
+            job_id = data["job"]["id"]
+
+            # Verify proxy reader endpoint
+            proxy_res = self.client.get("/api/proxy?url=https://careers.google.com/jobs/results/12345&mode=reader")
+            self.assertEqual(proxy_res.status_code, 200)
+            self.assertIn("Staff Reliability Engineer", proxy_res.text)
+            self.assertIn("CLIFF Clean Reader", proxy_res.text)
+
+            # Cleanup created job
+            del_res = self.client.delete(f"/api/jobs/{job_id}")
+            self.assertEqual(del_res.status_code, 200)
+
+    def test_ashby_job_ingestion_and_application_url_dedup(self):
+        base_url = "https://jobs.ashbyhq.com/The%20Agency%20Fund/278d859d-7b09-4d11-8fae-6fef45ab2b01"
+        app_url = f"{base_url}/application?utm_source=linkedin"
+        payload = {
+            "title": "AI / ML Engineer",
+            "company": "The Agency Fund",
+            "location": "Remote",
+            "url": base_url,
+            "raw_description": "Build scalable Python and FastAPI pipelines for social impact organizations.",
+            "source": "Ashby",
+        }
+        res1 = self.client.post("/api/jobs", json=payload)
+        self.assertEqual(res1.status_code, 200)
+        job_id = res1.json()["job"]["id"]
+        self.assertEqual(res1.json()["job"]["source"], "Ashby")
+        self.assertEqual(res1.json()["job"]["url"], base_url)
+
+        # Ingesting from /application tab with query params must upsert the same Job row
+        res2 = self.client.post("/api/jobs", json={**payload, "url": app_url})
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res2.json()["job"]["id"], job_id)
+        self.assertEqual(res2.json()["job"]["url"], base_url)
+
+        # Cleanup
+        self.assertEqual(self.client.delete(f"/api/jobs/{job_id}").status_code, 200)
+
 if __name__ == "__main__":
     unittest.main()
+
 
 
 

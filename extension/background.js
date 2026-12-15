@@ -2,7 +2,22 @@
 console.log("[CLIFF Background Worker] Initialized");
 
 const SYNC_ALARM_NAME = "cliff_background_sync_alarm";
-const API_BASE = "https://cliff-backend-prod-gimnyg4ehq-uc.a.run.app/api";
+const LOCAL_API_BASE = "http://localhost:8000/api";
+const PROD_API_BASE = "https://cliff-backend-prod-gimnyg4ehq-uc.a.run.app/api";
+
+async function resolveApiBase() {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 1500);
+  try {
+    const res = await fetch(`${LOCAL_API_BASE}/health`, { signal: controller.signal });
+    if (res.ok) return LOCAL_API_BASE;
+  } catch {
+    // Local backend not running; fall back to Cloud Run
+  } finally {
+    clearTimeout(timeout);
+  }
+  return PROD_API_BASE;
+}
 
 // Set up periodic alarm on extension installation or startup
 chrome.runtime.onInstalled.addListener(() => {
@@ -23,10 +38,11 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 // Sync active applications with open browser sessions
 async function syncActiveApplications() {
   try {
+    const apiBase = await resolveApiBase();
     // 1. Fetch active application URLs from CLIFF backend
-    const res = await fetch(`${API_BASE}/jobs/active-urls`);
+    const res = await fetch(`${apiBase}/jobs/active-urls`);
     if (!res.ok) {
-      console.log("[CLIFF Sync] Backend unreachable at", API_BASE);
+      console.log("[CLIFF Sync] Backend unreachable at", apiBase);
       return { success: false, reason: "Backend unreachable" };
     }
     const activeJobs = await res.json();
@@ -59,7 +75,7 @@ async function syncActiveApplications() {
               console.log(`[CLIFF Sync] Status change detected for ${job.title}: ${job.status} -> ${detected.cliff_status}`);
               
               // Push status update to FastAPI backend
-              await fetch(`${API_BASE}/jobs/${job.id}/status`, {
+              await fetch(`${apiBase}/jobs/${job.id}/status`, {
                 method: "PUT",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
@@ -101,11 +117,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === "ingest_job") {
-    fetch(`${API_BASE}/jobs`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(request.jobData)
-    })
+    resolveApiBase()
+      .then((apiBase) =>
+        fetch(`${apiBase}/jobs`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(request.jobData)
+        })
+      )
       .then(async res => {
         if (!res.ok) {
           const errText = await res.text();
