@@ -3,13 +3,11 @@ import {
   Briefcase, 
   Layers, 
   Sparkles, 
-  UserCheck, 
   Plus, 
-  CheckCircle2, 
-  AlertCircle,
   TrendingUp,
   Cpu,
-  RotateCw
+  RotateCw,
+  FileText
 } from "lucide-react";
 
 export default function Navbar({ 
@@ -72,15 +70,15 @@ export default function Navbar({
           </button>
 
           <button
-            onClick={() => setCurrentTab("profile")}
+            onClick={() => setCurrentTab("resume")}
             className={`flex items-center space-x-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all ${
-              currentTab === "profile"
+              currentTab === "resume"
                 ? "bg-white text-stone-900 shadow-xs border border-stone-200/80 font-semibold"
                 : "text-stone-600 hover:text-stone-900 hover:bg-white/60"
             }`}
           >
-            <UserCheck className="w-3.5 h-3.5 text-[#4D7C5F]" />
-            <span>Profile & Master ATS</span>
+            <FileText className="w-3.5 h-3.5 text-[#C25E38]" />
+            <span>Master Resume &amp; ATS</span>
           </button>
         </nav>
 

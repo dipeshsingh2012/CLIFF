@@ -1,73 +1,80 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import Navbar from "./components/Navbar";
 import KanbanBoard from "./components/KanbanBoard";
 import JobDetailModal from "./components/JobDetailModal";
 import StudioView from "./components/StudioView";
-import ProfileManager from "./components/ProfileManager";
+import MasterResumeBuilder from "./components/MasterResumeBuilder";
 import AddJobModal from "./components/AddJobModal";
+import InAppBrowser from "./components/InAppBrowser";
 import { getJobs, updateJobStatus, deleteJob, checkHealth } from "./api";
+import { useAppRoute } from "./router";
 
 export default function App() {
-  const [currentTab, setCurrentTab] = useState("pipeline"); // pipeline | studio | profile
+  const { route, navigate, updateParams } = useAppRoute();
   const [jobs, setJobs] = useState([]);
   const [isLoadingJobs, setIsLoadingJobs] = useState(true);
   const [isOnline, setIsOnline] = useState(false);
-
-  // Modals & Selection
-  const [activeJobModal, setActiveJobModal] = useState(null);
-  const [isAddModalOpen, setIsAddModalOpen] = useState(false);
-  const [studioJobId, setStudioJobId] = useState(null);
-  const [studioSubTab, setStudioSubTab] = useState("resume");
   const [isRefreshing, setIsRefreshing] = useState(false);
 
-  useEffect(() => {
-    fetchJobs();
-    checkBackendHealth();
-    
-    // Auto-poll backend every 2 minutes (120,000ms) for newly scraped jobs
-    const jobsInterval = setInterval(() => {
-      fetchJobs(false);
-    }, 120000);
+  const currentTab = route.tab;
+  const studioSubTab = route.studioSubTab;
+  const studioJobId = route.studioJobId ?? (jobs[0]?.id ?? null);
 
-    const healthInterval = setInterval(checkBackendHealth, 120000);
+  const rawModalJobId = Number(route.params.get("job"));
+  const activeJobModal = Number.isInteger(rawModalJobId) && rawModalJobId > 0
+    ? jobs.find((j) => j.id === rawModalJobId) || null
+    : null;
+  const jobModalView = route.params.get("view") === "browser" ? "browser" : "intel";
+  const isAddModalOpen = route.params.get("add") === "1";
 
-
-    return () => {
-      clearInterval(jobsInterval);
-      clearInterval(healthInterval);
-    };
-  }, []);
-
-  const checkBackendHealth = async () => {
+  const checkBackendHealth = useCallback(async () => {
     const ok = await checkHealth();
     setIsOnline(ok);
-  };
+  }, []);
 
-  const fetchJobs = async (showLoading = true) => {
+  const fetchJobs = useCallback(async (showLoading = true) => {
     if (showLoading) setIsRefreshing(true);
     try {
       const data = await getJobs();
       setJobs(data);
-      if (data.length > 0 && !studioJobId) {
-        setStudioJobId(data[0].id);
-      }
     } catch (err) {
-      console.error("Error loading jobs:", err);
+      console.error("[CLIFF App] Error loading jobs:", err);
     } finally {
       setIsLoadingJobs(false);
       if (showLoading) setIsRefreshing(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    fetchJobs();
+    checkBackendHealth();
+    const jobsInterval = setInterval(() => fetchJobs(false), 120000);
+    const healthInterval = setInterval(checkBackendHealth, 120000);
+    return () => {
+      clearInterval(jobsInterval);
+      clearInterval(healthInterval);
+    };
+  }, [fetchJobs, checkBackendHealth]);
+
+  // Keep /studio URL canonical with the resolved job ID once jobs load
+  useEffect(() => {
+    if (currentTab === "studio" && !route.studioJobId && jobs.length > 0) {
+      navigate({
+        tab: "studio",
+        studioJobId: jobs[0].id,
+        studioSubTab,
+        params: route.params,
+        replace: true,
+      });
+    }
+  }, [currentTab, route.studioJobId, studioSubTab, route.params, jobs, navigate]);
 
   const handleUpdateStatus = async (jobId, newStatus, notes = null) => {
     try {
       await updateJobStatus(jobId, newStatus, notes);
-      await fetchJobs();
-      if (activeJobModal && activeJobModal.id === jobId) {
-        setActiveJobModal((prev) => prev ? { ...prev, status: newStatus, notes: notes !== null ? notes : prev.notes } : null);
-      }
+      await fetchJobs(false);
     } catch (err) {
-      console.error("Error updating status:", err);
+      console.error(`[CLIFF App] Error updating status for job id=${jobId}:`, err);
     }
   };
 
@@ -76,19 +83,30 @@ export default function App() {
     try {
       await deleteJob(jobId);
       if (activeJobModal && activeJobModal.id === jobId) {
-        setActiveJobModal(null);
+        updateParams({ job: null, view: null }, { replace: true });
       }
-      await fetchJobs();
+      await fetchJobs(false);
     } catch (err) {
-      console.error("Error deleting job:", err);
+      console.error(`[CLIFF App] Error deleting job id=${jobId}:`, err);
     }
   };
 
+  const handleSelectTab = (tab) => {
+    navigate({
+      tab,
+      studioJobId: tab === "studio" ? (studioJobId || jobs[0]?.id || null) : null,
+      studioSubTab: "resume",
+      params: null,
+    });
+  };
+
   const handleOpenStudio = (job, subTab = "resume") => {
-    setStudioJobId(job.id);
-    setStudioSubTab(subTab);
-    setCurrentTab("studio");
-    if (activeJobModal) setActiveJobModal(null);
+    navigate({
+      tab: "studio",
+      studioJobId: job.id,
+      studioSubTab: subTab,
+      params: null,
+    });
   };
 
   const handleOpenRoadmap = (job) => {
@@ -108,12 +126,12 @@ export default function App() {
       {/* Top Navbar */}
       <Navbar
         currentTab={currentTab}
-        setCurrentTab={setCurrentTab}
+        setCurrentTab={handleSelectTab}
         jobsCount={totalJobsCount}
         avgScore={avgScore}
         activeCount={activeCount}
         isOnline={isOnline}
-        onOpenAddModal={() => setIsAddModalOpen(true)}
+        onOpenAddModal={() => updateParams({ add: "1" }, { replace: false })}
         onRefresh={() => fetchJobs(true)}
         isRefreshing={isRefreshing}
       />
@@ -141,7 +159,11 @@ export default function App() {
             ) : (
               <KanbanBoard
                 jobs={jobs}
-                onSelectJob={(job) => setActiveJobModal(job)}
+                searchTerm={route.params.get("q") || ""}
+                minScore={Number(route.params.get("minScore")) || 0}
+                modeFilter={route.params.get("mode") || "ALL"}
+                onChangeFilters={(patch) => updateParams(patch, { replace: true })}
+                onSelectJob={(job) => updateParams({ job: job.id, view: "intel" }, { replace: false })}
                 onUpdateStatus={handleUpdateStatus}
                 onDeleteJob={handleDeleteJob}
                 onOpenStudio={(job) => handleOpenStudio(job)}
@@ -154,16 +176,52 @@ export default function App() {
           <StudioView
             jobs={jobs}
             selectedJobId={studioJobId}
-            onSelectJobId={(id) => setStudioJobId(id)}
-            initialTab={studioSubTab}
+            activeSubTab={studioSubTab}
+            routeParams={route.params}
+            onSelectJobId={(id) =>
+              navigate({ tab: "studio", studioJobId: id, studioSubTab, params: null })
+            }
+            onChangeSubTab={(nextSub) =>
+              navigate({ tab: "studio", studioJobId, studioSubTab: nextSub, params: null })
+            }
+            onUpdateParams={updateParams}
             onSkillGraduated={() => fetchJobs(false)}
           />
         )}
 
-        {currentTab === "profile" && (
-          <ProfileManager
-            onProfileUpdated={() => fetchJobs()}
+        {currentTab === "resume" && (
+          <MasterResumeBuilder
+            activeSubTab={route.params.get("view") === "ats" ? "ats" : "builder"}
+            onChangeSubTab={(sub) =>
+              updateParams({ view: sub === "ats" ? "ats" : null }, { replace: false })
+            }
+            onMasterUpdated={() => fetchJobs(false)}
           />
+        )}
+
+        {currentTab === "browser" && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between pb-1">
+              <div>
+                <h1 className="text-xl font-bold tracking-tight text-stone-900">
+                  Instant URL Parser & Reader Studio
+                </h1>
+                <p className="text-xs text-stone-500">
+                  Paste any job link to instantly extract structured requirements, evaluate skill gaps, and view clean formatting without iframe authwalls.
+                </p>
+              </div>
+            </div>
+            <div className="min-h-[75vh]">
+              <InAppBrowser
+                initialUrl={route.params.get("url") || ""}
+                initialMode={route.params.get("mode") || "url"}
+                onUrlStateChange={(patch) => updateParams(patch, { replace: true })}
+                jobs={jobs}
+                onJobUpdated={() => fetchJobs()}
+                onOpenStudio={(job) => handleOpenStudio(job)}
+              />
+            </div>
+          </div>
         )}
 
       </main>
@@ -179,8 +237,11 @@ export default function App() {
       {/* Job Detail Side-by-side Modal */}
       {activeJobModal && (
         <JobDetailModal
+          key={activeJobModal.id}
           job={activeJobModal}
-          onClose={() => setActiveJobModal(null)}
+          viewTab={jobModalView}
+          onChangeViewTab={(nextView) => updateParams({ view: nextView }, { replace: true })}
+          onClose={() => updateParams({ job: null, view: null }, { replace: false })}
           onUpdateStatus={handleUpdateStatus}
           onOpenStudio={handleOpenStudio}
           onOpenRoadmap={handleOpenRoadmap}
@@ -188,11 +249,13 @@ export default function App() {
         />
       )}
 
-      {/* Add Job Modal */}
+      {/* Add Job Modal - Unified Ingestion & AI Reader */}
       <AddJobModal
         isOpen={isAddModalOpen}
-        onClose={() => setIsAddModalOpen(false)}
+        onClose={() => updateParams({ add: null }, { replace: false })}
         onJobCreated={() => fetchJobs()}
+        onOpenStudio={(job) => handleOpenStudio(job)}
+        jobs={jobs}
       />
 
     </div>

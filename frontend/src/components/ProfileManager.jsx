@@ -34,7 +34,7 @@ import {
   getResumeUploadStatus
 } from "../api";
 
-export default function ProfileManager({ onProfileUpdated }) {
+export default function ProfileManager({ routeParams = null, onUpdateParams = null, onProfileUpdated, onOpenMasterBuilder = null }) {
   const [profile, setProfile] = useState(null);
   const [newSkill, setNewSkill] = useState("");
   const [isSaving, setIsSaving] = useState(false);
@@ -47,11 +47,68 @@ export default function ProfileManager({ onProfileUpdated }) {
   const [uploadStatus, setUploadStatus] = useState("");
   const [uploadSuccessMessage, setUploadSuccessMessage] = useState("");
   const [uploadError, setUploadError] = useState("");
-  const [expandedBlockIndex, setExpandedBlockIndex] = useState(0);
+  const rawUrlBlock = routeParams?.get("block");
+  const parsedUrlBlock = rawUrlBlock !== null && rawUrlBlock !== undefined ? Number(rawUrlBlock) : 0;
+  const [localExpandedBlock, setLocalExpandedBlock] = useState(Number.isInteger(parsedUrlBlock) ? parsedUrlBlock : 0);
+  const expandedBlockIndex = onUpdateParams
+    ? (Number.isInteger(parsedUrlBlock) ? parsedUrlBlock : 0)
+    : localExpandedBlock;
+  const setExpandedBlockIndex = (idx) => {
+    setLocalExpandedBlock(idx);
+    if (onUpdateParams) onUpdateParams({ block: idx === 0 ? null : idx }, { replace: true });
+  };
 
   useEffect(() => {
     loadProfile();
   }, []);
+
+  const pendingTaskId = routeParams?.get("task") || "";
+
+  // Resume polling an in-flight async resume upload task if ?task=<task_id> is in the URL
+  useEffect(() => {
+    if (!pendingTaskId || isUploading) return;
+    let cancelled = false;
+
+    async function resumeTaskPolling() {
+      setIsUploading(true);
+      setUploadError("");
+      setUploadStatus("Resuming resume analysis task...");
+      for (let attempt = 0; attempt < 20 && !cancelled; attempt++) {
+        try {
+          const taskData = await getResumeUploadStatus(pendingTaskId);
+          if (cancelled) return;
+          if (taskData.stage_message) setUploadStatus(taskData.stage_message);
+          if (taskData.status === "COMPLETED") {
+            if (taskData.profile) setProfile(taskData.profile);
+            else await loadProfile();
+            setUploadSuccessMessage(taskData.stage_message || "Resume extracted and decomposed successfully!");
+            if (onUpdateParams) onUpdateParams({ task: null }, { replace: true });
+            if (onProfileUpdated) onProfileUpdated();
+            setIsUploading(false);
+            return;
+          }
+          if (taskData.status === "FAILED") {
+            setUploadError(taskData.error_message || "Resume processing failed.");
+            if (onUpdateParams) onUpdateParams({ task: null }, { replace: true });
+            setIsUploading(false);
+            return;
+          }
+        } catch {
+          if (onUpdateParams) onUpdateParams({ task: null }, { replace: true });
+          setIsUploading(false);
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+      if (!cancelled) setIsUploading(false);
+    }
+
+    resumeTaskPolling();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingTaskId]);
 
   const loadProfile = async () => {
     try {
@@ -124,6 +181,10 @@ export default function ProfileManager({ onProfileUpdated }) {
 
       let result;
       if (signedData && signedData.mode === "gcs" && signedData.signed_url) {
+        // Persist task_id in URL so page reload resumes status polling automatically
+        if (onUpdateParams && signedData.task_id) {
+          onUpdateParams({ task: signedData.task_id }, { replace: true });
+        }
         // Direct GCS upload flow (Production Event-Driven)
         setUploadStatus(`Uploading document directly to Google Cloud Storage...`);
         await uploadDirectToStorage(signedData.signed_url, file, signedData.content_type);
@@ -179,9 +240,11 @@ export default function ProfileManager({ onProfileUpdated }) {
 
       setProfile(result.profile);
       setUploadSuccessMessage(result.message || "Resume extracted and decomposed successfully!");
+      if (onUpdateParams) onUpdateParams({ task: null }, { replace: true });
       if (onProfileUpdated) onProfileUpdated();
       setTimeout(() => setUploadSuccessMessage(""), 6000);
     } catch (err) {
+      if (onUpdateParams) onUpdateParams({ task: null }, { replace: true });
       console.error(err);
       setUploadError(err.message || "Failed to parse resume document.");
     } finally {
@@ -232,27 +295,39 @@ export default function ProfileManager({ onProfileUpdated }) {
           </p>
         </div>
 
-        <button
-          onClick={handleSave}
-          disabled={isSaving}
-          className={`flex items-center space-x-2 text-white font-bold text-xs px-5 py-2.5 rounded-xl shadow-xs transition-all active:scale-95 ${
-            saveSuccess
-              ? "bg-[#2C6E49] hover:bg-[#23583a]"
-              : "bg-[#C25E38] hover:bg-[#B34B22]"
-          }`}
-        >
-          {saveSuccess ? (
-            <>
-              <Check className="w-4 h-4 stroke-[3]" />
-              <span>Profile Saved & Scores Synced!</span>
-            </>
-          ) : (
-            <>
-              <Save className="w-4 h-4" />
-              <span>{isSaving ? "Saving & Re-calculating..." : "Save Master Profile"}</span>
-            </>
+        <div className="flex items-center gap-2">
+          {onOpenMasterBuilder && (
+            <button
+              type="button"
+              onClick={onOpenMasterBuilder}
+              className="flex items-center space-x-1.5 bg-white hover:bg-[#FDF4EF] text-[#C25E38] font-bold text-xs px-4 py-2.5 rounded-xl border border-[#F2D7C9] shadow-xs transition-all"
+            >
+              <FileText className="w-4 h-4" />
+              <span>Open Master Resume Builder</span>
+            </button>
           )}
-        </button>
+          <button
+            onClick={handleSave}
+            disabled={isSaving}
+            className={`flex items-center space-x-2 text-white font-bold text-xs px-5 py-2.5 rounded-xl shadow-xs transition-all active:scale-95 ${
+              saveSuccess
+                ? "bg-[#2C6E49] hover:bg-[#23583a]"
+                : "bg-[#C25E38] hover:bg-[#B34B22]"
+            }`}
+          >
+            {saveSuccess ? (
+              <>
+                <Check className="w-4 h-4 stroke-[3]" />
+                <span>Profile Saved & Scores Synced!</span>
+              </>
+            ) : (
+              <>
+                <Save className="w-4 h-4" />
+                <span>{isSaving ? "Saving & Re-calculating..." : "Save Master Profile"}</span>
+              </>
+            )}
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
