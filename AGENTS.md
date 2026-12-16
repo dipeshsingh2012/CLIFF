@@ -4,6 +4,15 @@ description: Core workspace rules for CLIFF (plan-first gate, atomic edits, craf
 
 # CLIFF Workspace Rules (`/home/dipes/projects/CLIFF`)
 
+## 0. Root-Cause Fixes Only (Repo-Wide Engineering Standard)
+- **Diagnose Before Editing (Mandatory Gate):** Before editing non-trivial pipeline or cross-layer code, trace the exact end-to-end data flow (e.g., `Extension DOM Scraper -> Message Passing -> Backend API -> DB Query -> Gemini Prompt -> DOM Injection`) and cite exact file paths and line numbers where context is lost, truncated, or hardcoded.
+- **Banned Band-Aid Patterns:**
+  - **No silent fallbacks or swallowed errors:** Never substitute fake string-template sentences when an LLM API fails (specifically: no `provider=heuristic state=fallback` on `/api/ai/draft-answer` hiding Vertex AI errors behind `200 OK`). Surface explicit `provider=vertex_error` details in structured logs, HTTP errors, and the Chrome extension UI.
+  - **No post-hoc string/regex scrubbing** of LLM outputs to hide weak prompts (e.g., no `.replace()` filters for buzzwords—fix the prompt and input context; linters are observational telemetry only).
+  - **No duplicate parallel pipelines or misleading telemetry:** Consolidate or delete legacy prompt templates, unused helpers, and deprecated model strings, and never log a requested model name as succeeded when the call actually failed (`draft_ms=0.0`).
+  - **No scattered site-specific hacks:** Keep ATS-specific DOM selectors in a dedicated centralized `atsSelectors` config map (`extension/ats-selectors.js`) rather than ad-hoc `if (url.includes(...))` conditionals.
+- **Phased Execution:** For multi-layer changes, get approval on the diagnosis first, then execute in isolated layers (rules & backend context integrity → AI chain → extension DOM & debug UI).
+
 ## 1. Workflow & Dev Safety
 - **Contract-surface gate**: Before adding/altering a `SQLModel` table/column, FastAPI request/response contract, GCS/Terraform infra contract, Chrome extension manifest permission/message contract, or major UI view/route, write `docs/<slug>-design.md` (goals, reuse, contracts, edge cases, Mermaid, verification) + plan artifact (`RequestFeedback: true`) and wait for approval. *Exempt*: single-file bugfixes & internal refactors with unchanged contracts.
 - **No server restarts**: Never restart FastAPI/Uvicorn (`:8000`) or Vite (`:5173`) unless explicitly asked.
@@ -19,7 +28,7 @@ description: Core workspace rules for CLIFF (plan-first gate, atomic edits, craf
 
 ## 3. Backend (`backend/`)
 - **Env & tests**: Use `/home/dipes/projects/CLIFF/backend/venv/bin/python` and `PYTHONPATH=backend:. backend/venv/bin/pytest tests/ -q` (SQLite default in tests; Postgres 16 in CI; Neon Postgres in prod). Keep Python syntax **3.11-compatible** (`.github/workflows/ci.yml` runs Python 3.11).
-- **AI Engine**: Route all LLM calls via `backend/ai_engine.py` (`_call_llm_json`: Vertex AI Gemini primary → OpenAI fallback → deterministic heuristic safety net). Preserve offline/keyless heuristic fallback (`_heuristic_skill_extraction`, `_heuristic_resume_parse`, etc.) for every AI feature.
+- **AI Engine**: Route all LLM calls via `backend/ai_engine.py` (`_call_llm_json` / `_call_llm_json_with_telemetry` via Vertex AI Gemini in `GCP_PROJECT_ID`/`GCP_REGION`). For `/api/ai/draft-answer` (`backend/draft_pipeline.py`), **never** fall back silently to heuristic string templates—surface `provider=vertex_error` and return a structured error response. Preserve offline/keyless heuristic fallbacks only for non-draft parsing utilities (`_heuristic_skill_extraction`, `_heuristic_resume_parse`).
 - **Scraper, Proxy & Storage safety**: Route scraping/proxy HTML rewriting through `backend/scraper.py` (`fetch_and_parse_url`, `rewrite_html_for_proxy`, `generate_reader_mode_html`). Validate URLs (`http`/`https` only), block SSRF targets (loopback, RFC1918 private networks, link-local / GCP metadata `169.254.169.254`), enforce `httpx` timeouts/size caps, and sanitize rewritten/reader HTML. Validate GCS `object_name`/`bucket_name`, Pub/Sub push payloads (`/api/internal/events/resume-uploaded`), and uploaded resume file types/sizes.
 - **Validation & DB**: Ban untyped `dict` request bodies; require Pydantic v2 `BaseModel` with `model_config = ConfigDict(extra="forbid")`. Keep `SQLModel` migrations backward-compatible across Neon Postgres (nullable or explicit default, `IF NOT EXISTS`) and SQLite tests, and maintain cascade cleanup for `Job` children (`JobIntelligence`, `JobLearningModule`). Mask credentials in logs (`_mask_db_url`) and never log API keys.
 - **Observability**: Add structured `logger.info`/`warning` with `[FeatureTag]` (e.g., `[Lifespan]`, `[Database]`, `[AI Engine]`, `[Scraper]`) and preserve `x-request-id` middleware.
