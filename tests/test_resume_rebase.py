@@ -236,6 +236,9 @@ class ResumeRebaseTestCase(unittest.TestCase):
         # Visible '• ' bullet prefix on experience bullets
         self.assertTrue(any(p.startswith("• Led 3 engineering teams") for p in paragraphs))
         self.assertIn("Manipuri • Bengali • English • Hindi", exported_text)
+        # ATS-visible LinkedIn URL in DOCX XML text stream + clickable OOXML hyperlink
+        docx_xml_text = "".join(exported_doc.element.body.itertext())
+        self.assertIn("linkedin.com/in/dipesh-singh", docx_xml_text)
         self.assertTrue(
             any(
                 "hyperlink" in str(rel.reltype).lower() and "linkedin.com/in/dipesh-singh" in str(rel.target_ref)
@@ -247,7 +250,7 @@ class ResumeRebaseTestCase(unittest.TestCase):
         self.assertEqual(res_html.status_code, 200)
         self.assertIn("Engineering Manager | Full Stack &amp; AI Enthusiast", res_html.text)
         self.assertIn('<a href="https://linkedin.com/in/dipesh-singh"', res_html.text)
-        self.assertIn(">LinkedIn</a>", res_html.text)
+        self.assertIn(">linkedin.com/in/dipesh-singh</a>", res_html.text)
         self.assertIn("<h2>Languages</h2>", res_html.text)
         self.assertIn("Manipuri &bull; Bengali &bull; English &bull; Hindi", res_html.text)
 

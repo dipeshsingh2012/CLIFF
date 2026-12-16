@@ -10,6 +10,7 @@ import io
 import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 from docx import Document
 from docx.shared import Inches, Pt, RGBColor
@@ -357,19 +358,81 @@ def sanitize_export_filename(full_name: str, company: str, ext: str) -> str:
     return f"{cleaned[:80]}.{ext}"
 
 
+_SAFE_SCHEME_RE = re.compile(r"^(https?://|mailto:)", flags=re.IGNORECASE)
+_UNSAFE_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*:", flags=re.IGNORECASE)
+
+
+def normalize_href(url: str) -> str:
+    """Normalizes a profile URL to a safe http(s):// or mailto: href, or returns '' if invalid."""
+    raw = str(url or "").strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return ""
+    if _SAFE_SCHEME_RE.match(raw):
+        return raw
+    if _UNSAFE_SCHEME_RE.match(raw):
+        return ""
+    candidate = f"https://{raw.lstrip('/')}"
+    parsed = urlparse(candidate)
+    if parsed.netloc and "." in parsed.netloc:
+        return candidate
+    return ""
+
+
+def format_ats_link_text(url: str) -> str:
+    """Formats a normalized URL as concise, ATS-parseable visible text (e.g. linkedin.com/in/handle)."""
+    normalized = normalize_href(url)
+    if not normalized:
+        return ""
+    if normalized.lower().startswith("mailto:"):
+        return normalized[7:].strip()
+    parsed = urlparse(normalized)
+    host = re.sub(r"^www\.", "", (parsed.netloc or "").lower())
+    path = (parsed.path or "").rstrip("/")
+    return f"{host}{path}" if host else normalized
+
+
+def collect_profile_links(profile: Optional[UserProfile]) -> List[Dict[str, str]]:
+    """Collects deduplicated, normalized links from resume_sections.links and UserProfile URL columns."""
+    if not profile:
+        return []
+    sections = profile.resume_sections if isinstance(profile.resume_sections, dict) else {}
+    raw_items: List[Tuple[str, str]] = []
+    for item in sections.get("links") or []:
+        if isinstance(item, dict):
+            raw_items.append((str(item.get("label") or "Link").strip(), str(item.get("url") or "").strip()))
+    for label, url in (
+        ("LinkedIn", profile.linkedin_url),
+        ("GitHub", profile.github_url),
+        ("Portfolio", profile.portfolio_url),
+    ):
+        if str(url or "").strip():
+            raw_items.append((label, str(url).strip()))
+
+    seen: set[str] = set()
+    links: List[Dict[str, str]] = []
+    for label, raw_url in raw_items:
+        normalized = normalize_href(raw_url)
+        if not normalized:
+            continue
+        key = format_ats_link_text(normalized).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        links.append({"label": label or "Link", "url": normalized})
+    return links
+
+
 def _build_contact_line(profile: Optional[UserProfile]) -> str:
     """Assembles a single-line ATS-safe contact header from UserProfile."""
     if not profile:
         return ""
-    items = [
-        profile.location,
-        profile.email,
-        profile.phone,
-        profile.linkedin_url,
-        profile.github_url,
-        profile.portfolio_url,
+    plain_items = [
+        str(x).strip()
+        for x in (profile.location, profile.email, profile.phone)
+        if str(x or "").strip()
     ]
-    return "  |  ".join(str(x).strip() for x in items if str(x or "").strip())
+    link_items = [format_ats_link_text(l["url"]) for l in collect_profile_links(profile)]
+    return "  |  ".join(x for x in (plain_items + link_items) if x)
 
 
 def build_resume_docx(profile: Optional[UserProfile], record: TailoredResume) -> bytes:
@@ -495,7 +558,21 @@ def build_resume_print_html(profile: Optional[UserProfile], record: TailoredResu
     """Generates an HTML-escaped single-column ATS print template for Save-as-PDF."""
     esc = html.escape
     full_name = esc(profile.full_name if profile else "Candidate Resume")
-    contact = esc(_build_contact_line(profile))
+    plain_contact = [
+        esc(str(x).strip())
+        for x in (
+            profile.location if profile else "",
+            profile.email if profile else "",
+            profile.phone if profile else "",
+        )
+        if str(x or "").strip()
+    ]
+    link_anchors = [
+        f'<a href="{esc(l["url"])}" target="_blank" rel="noopener noreferrer">{esc(format_ats_link_text(l["url"]))}</a>'
+        for l in collect_profile_links(profile)
+    ]
+    contact_html = " | ".join(plain_contact)
+    links_html = " | ".join(link_anchors)
     summary = esc(record.tailored_summary or "")
     categories = normalize_skill_categories(
         record.skill_categories or None,
@@ -516,13 +593,19 @@ def build_resume_print_html(profile: Optional[UserProfile], record: TailoredResu
         if not isinstance(exp, dict):
             continue
         role = esc(str(exp.get("role") or "Experience"))
-        period = esc(str(exp.get("period") or ""))
+        company = esc(str(exp.get("company") or "").strip())
+        period = esc(str(exp.get("period") or "").strip())
         bullets_html = "".join(
             f"<li>{esc(str(b))}</li>" for b in (exp.get("bullets") or []) if str(b).strip()
         )
-        period_span = f'<span class="period">{period}</span>' if period else ""
+        sub_parts: List[str] = []
+        if company:
+            sub_parts.append(f"<strong>{company}</strong>")
+        if period:
+            sub_parts.append(f'<span class="period">{period}</span>')
+        subline = f'<div class="subline">{" | ".join(sub_parts)}</div>' if sub_parts else ""
         exp_blocks.append(
-            f'<div class="role-block"><div class="role-header"><h3>{role}</h3>{period_span}</div>'
+            f'<div class="role-block"><h3>{role}</h3>{subline}'
             f"<ul>{bullets_html}</ul></div>"
         )
 
@@ -535,17 +618,20 @@ def build_resume_print_html(profile: Optional[UserProfile], record: TailoredResu
 <style>
   @page {{ size: letter; margin: 0.5in 0.6in; }}
   * {{ box-sizing: border-box; }}
-  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: #1c1917; margin: 0 auto; max-width: 8.5in; padding: 24px 32px; line-height: 1.4; font-size: 10.5pt; }}
+  body {{ font-family: Arial, Helvetica, "Liberation Sans", sans-serif; color: #1c1917; margin: 0 auto; max-width: 8.5in; padding: 24px 32px; line-height: 1.4; font-size: 10.5pt; }}
   .toolbar {{ display: flex; justify-content: flex-end; gap: 8px; margin-bottom: 16px; }}
   .print-btn {{ background: #0f5c6e; color: #fff; border: none; border-radius: 6px; padding: 8px 14px; font-weight: 600; cursor: pointer; font-size: 12px; }}
   header {{ padding-bottom: 8px; margin-bottom: 12px; }}
-  h1 {{ margin: 0 0 4px 0; font-size: 20pt; letter-spacing: -0.02em; color: #0f5c6e; }}
+  h1 {{ margin: 0 0 4px 0; font-size: 20pt; letter-spacing: normal; color: #0f5c6e; }}
   .contact {{ font-size: 9.5pt; color: #1c1917; }}
+  .contact-links {{ font-size: 9.5pt; color: #1c1917; margin-top: 2px; }}
+  .contact a, .contact-links a {{ color: #1c1917; text-decoration: none; }}
+  .contact a:hover, .contact-links a:hover {{ text-decoration: underline; }}
   h2 {{ font-size: 11.5pt; font-weight: 700; color: #0f5c6e; padding-bottom: 2px; margin: 14px 0 6px 0; }}
   .role-block {{ margin-bottom: 10px; page-break-inside: avoid; }}
-  .role-header {{ display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }}
   h3 {{ margin: 0; font-size: 10.5pt; font-weight: 700; color: #0f5c6e; }}
-  .period {{ font-size: 9pt; color: #57534e; white-space: nowrap; }}
+  .subline {{ font-size: 9.5pt; color: #44403c; margin-top: 1px; }}
+  .period {{ font-size: 9.5pt; color: #57534e; font-style: italic; white-space: nowrap; }}
   ul {{ margin: 4px 0 0 0; padding-left: 18px; }}
   li {{ margin-bottom: 3px; }}
   p {{ margin: 0 0 6px 0; }}
@@ -558,7 +644,8 @@ def build_resume_print_html(profile: Optional[UserProfile], record: TailoredResu
   </div>
   <header>
     <h1>{full_name}</h1>
-    <div class="contact">{contact}</div>
+    {('<div class="contact">' + contact_html + '</div>') if contact_html else ""}
+    {('<div class="contact-links">' + links_html + '</div>') if links_html else ""}
   </header>
   {"<section><h2>Professional Summary</h2><p>" + summary + "</p></section>" if summary else ""}
   {"<section><h2>Core Skills</h2>" + skills_html + "</section>" if skills_html else ""}

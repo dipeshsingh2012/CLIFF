@@ -4,6 +4,19 @@ import MetricHighlightText from "./MetricHighlightText";
 import ResumeLintBanner from "./ResumeLintBanner";
 import { ensureSkillCategories, mergeLiveLintWarnings } from "../types/resume";
 
+function normalizePreviewHref(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed || /\s/.test(trimmed)) return "";
+  if (/^(https?:\/\/|mailto:)/i.test(trimmed)) return trimmed;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return "";
+  return trimmed.includes(".") ? `https://${trimmed.replace(/^\/+/, "")}` : "";
+}
+
+function formatAtsDisplayUrl(href) {
+  if (/^mailto:/i.test(href)) return href.slice(7);
+  return href.replace(/^https?:\/\/(www\.)?/i, "").replace(/\/+$/, "");
+}
+
 function formatPeriod(start, end, fallback) {
   if (start && end) return `${start} – ${end}`;
   return start || end || fallback || "";
@@ -19,12 +32,19 @@ export default function MasterResumePreview({
   mergeSummary = null,
 }) {
   const plainContact = [draft.location, draft.email, draft.phone].filter(Boolean);
-  const links = Array.isArray(draft.links) && draft.links.length > 0
-    ? draft.links.filter((l) => l?.url && /^(https?:\/\/|mailto:)/i.test(l.url))
+  const rawLinks = Array.isArray(draft.links) && draft.links.length > 0
+    ? draft.links
     : [
         draft.linkedin_url ? { label: "LinkedIn", url: draft.linkedin_url } : null,
         draft.github_url ? { label: "GitHub", url: draft.github_url } : null,
-      ].filter((l) => l && /^(https?:\/\/|mailto:)/i.test(l.url));
+        draft.portfolio_url ? { label: "Portfolio", url: draft.portfolio_url } : null,
+      ].filter(Boolean);
+  const links = rawLinks
+    .map((l) => {
+      const href = normalizePreviewHref(l?.url);
+      return href ? { label: formatAtsDisplayUrl(href) || l.label, url: href } : null;
+    })
+    .filter(Boolean);
   const skillCategories = ensureSkillCategories(draft.skill_categories, draft.skills);
   const lintWarnings = mergeLiveLintWarnings(draft);
   const addedSkillSet = new Set((mergeSummary?.added_skills || []).map((s) => s.toLowerCase()));

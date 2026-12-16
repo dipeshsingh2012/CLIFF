@@ -2,13 +2,14 @@ import React from "react";
 import { User, Sparkles, RefreshCw } from "lucide-react";
 
 const CONTACT_FIELDS = [
-  { key: "full_name", label: "Full Name", type: "text", placeholder: "Alex Rivera" },
+  { key: "full_name", label: "Full Name", type: "text", placeholder: "Your Full Name" },
   { key: "headline", label: "Headline Tagline", type: "text", placeholder: "Engineering Manager | Full Stack & AI Enthusiast" },
-  { key: "email", label: "Email", type: "email", placeholder: "alex@example.com" },
+  { key: "email", label: "Email", type: "email", placeholder: "you@example.com" },
   { key: "phone", label: "Phone", type: "text", placeholder: "+1 (555) 234-5678" },
   { key: "location", label: "Location", type: "text", placeholder: "San Francisco, CA / Remote" },
   { key: "linkedin_url", label: "LinkedIn URL", type: "url", placeholder: "https://linkedin.com/in/..." },
-  { key: "github_url", label: "GitHub / Portfolio", type: "url", placeholder: "https://github.com/..." },
+  { key: "github_url", label: "GitHub URL", type: "url", placeholder: "https://github.com/..." },
+  { key: "portfolio_url", label: "Portfolio / Website", type: "url", placeholder: "https://your-site.com" },
 ];
 
 export default function MasterHeaderSummary({

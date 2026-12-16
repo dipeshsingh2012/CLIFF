@@ -18,7 +18,12 @@ from docx.opc.constants import RELATIONSHIP_TYPE
 from docx.shared import Inches, Pt, RGBColor
 
 from models import UserProfile
-from resume_builder import _build_contact_line, sanitize_export_filename
+from resume_builder import (
+    _build_contact_line,
+    format_ats_link_text,
+    normalize_href,
+    sanitize_export_filename,
+)
 from resume_normalizer import (
     canonicalize_and_dedupe_skills,
     flatten_skill_categories,
@@ -132,9 +137,9 @@ def _default_links_from_profile(profile: UserProfile) -> List[Dict[str, str]]:
         ("GitHub", profile.github_url),
         ("Portfolio", profile.portfolio_url),
     ):
-        clean = str(url or "").strip()
-        if clean and _is_safe_href(clean):
-            links.append({"label": label, "url": clean})
+        normalized = normalize_href(url or "")
+        if normalized:
+            links.append({"label": label, "url": normalized})
     return links
 
 
@@ -154,11 +159,15 @@ def resolve_resume_sections(profile: UserProfile) -> Dict[str, Any]:
         max_categories=cat_cap,
     )
     raw_links = base.get("links") if isinstance(base.get("links"), list) else []
-    links = [
-        {"label": str(l.get("label") or "Link").strip(), "url": str(l.get("url") or "").strip()}
-        for l in raw_links
-        if isinstance(l, dict) and str(l.get("url") or "").strip()
-    ] or _default_links_from_profile(profile)
+    links: List[Dict[str, str]] = []
+    for item in raw_links:
+        if not isinstance(item, dict):
+            continue
+        normalized = normalize_href(item.get("url") or "")
+        if normalized:
+            links.append({"label": str(item.get("label") or "Link").strip(), "url": normalized})
+    if not links:
+        links = _default_links_from_profile(profile)
     return {
         "headline": str(base.get("headline") or "").strip(),
         "accent_color": f"#{_normalize_hex_color(base.get('accent_color'))}",
@@ -357,12 +366,13 @@ def serialize_master_resume(profile: UserProfile) -> Dict[str, Any]:
 
 
 def _add_docx_hyperlink(paragraph, label: str, url: str) -> None:
-    """Appends a real clickable OOXML w:hyperlink run with a clean dark anchor label."""
-    if not _is_safe_href(url):
+    """Appends a real clickable OOXML w:hyperlink run with ATS-visible link text."""
+    safe_url = normalize_href(url)
+    if not safe_url:
         run = paragraph.add_run(label)
         run.font.size = Pt(9.5)
         return
-    r_id = paragraph.part.relate_to(url, RELATIONSHIP_TYPE.HYPERLINK, is_external=True)
+    r_id = paragraph.part.relate_to(safe_url, RELATIONSHIP_TYPE.HYPERLINK, is_external=True)
     hyperlink = OxmlElement("w:hyperlink")
     hyperlink.set(qn("r:id"), r_id)
     new_run = OxmlElement("w:r")
@@ -443,37 +453,37 @@ def build_master_resume_docx(profile: UserProfile) -> bytes:
         h_run.font.size = Pt(10.5)
         h_run.font.color.rgb = charcoal_rgb
 
-    contact_parts = [str(x).strip() for x in (profile.email, profile.phone) if str(x or "").strip()]
-    links = [l for l in (sections.get("links") or []) if _is_safe_href(l.get("url", ""))]
-    location_part = str(profile.location or "").strip()
-    if contact_parts or links or location_part:
+    contact_parts = [
+        str(x).strip()
+        for x in (profile.location, profile.email, profile.phone)
+        if str(x or "").strip()
+    ]
+    links = [
+        {"label": l.get("label", "Link"), "url": normalize_href(l.get("url", ""))}
+        for l in (sections.get("links") or [])
+        if normalize_href(l.get("url", ""))
+    ]
+    if contact_parts:
         cp = doc.add_paragraph()
-        cp.paragraph_format.space_after = Pt(8)
-        emitted = False
-        for item in contact_parts:
-            if emitted:
+        cp.paragraph_format.space_after = Pt(2 if links else 8)
+        for idx, item in enumerate(contact_parts):
+            if idx > 0:
                 sep = cp.add_run(" | ")
                 sep.font.size = Pt(9.5)
                 sep.font.color.rgb = RGBColor(0x57, 0x53, 0x4E)
             r = cp.add_run(item)
             r.font.size = Pt(9.5)
             r.font.color.rgb = charcoal_rgb
-            emitted = True
-        for link in links:
-            if emitted:
-                sep = cp.add_run(" | ")
+    if links:
+        lp = doc.add_paragraph()
+        lp.paragraph_format.space_after = Pt(8)
+        for idx, link in enumerate(links):
+            if idx > 0:
+                sep = lp.add_run(" | ")
                 sep.font.size = Pt(9.5)
                 sep.font.color.rgb = RGBColor(0x57, 0x53, 0x4E)
-            _add_docx_hyperlink(cp, link["label"], link["url"])
-            emitted = True
-        if location_part:
-            if emitted:
-                sep = cp.add_run(" | ")
-                sep.font.size = Pt(9.5)
-                sep.font.color.rgb = RGBColor(0x57, 0x53, 0x4E)
-            r = cp.add_run(location_part)
-            r.font.size = Pt(9.5)
-            r.font.color.rgb = charcoal_rgb
+            display_text = format_ats_link_text(link["url"]) or link["label"]
+            _add_docx_hyperlink(lp, display_text, link["url"])
 
     if sections["summary"]:
         _add_docx_heading(doc, "Professional Summary", accent_rgb)
@@ -600,14 +610,22 @@ def build_master_resume_print_html(profile: UserProfile) -> str:
     accent_css = f"#{_normalize_hex_color(sections.get('accent_color'))}"
     full_name = esc(profile.full_name or "Candidate Resume")
     headline = esc(sections.get("headline") or "")
-    email_phone = [esc(str(x).strip()) for x in (profile.email, profile.phone) if str(x or "").strip()]
-    link_anchors = [
-        f'<a href="{esc(l["url"])}" target="_blank" rel="noopener noreferrer">{esc(l["label"])}</a>'
-        for l in (sections.get("links") or [])
-        if _is_safe_href(l.get("url", ""))
+    contact_primary = [
+        esc(str(x).strip())
+        for x in (profile.location, profile.email, profile.phone)
+        if str(x or "").strip()
     ]
-    loc_list = [esc(str(profile.location).strip())] if str(profile.location or "").strip() else []
-    contact_html = " | ".join(email_phone + link_anchors + loc_list)
+    link_anchors: List[str] = []
+    for item in sections.get("links") or []:
+        href = normalize_href(item.get("url", ""))
+        if not href:
+            continue
+        display_text = format_ats_link_text(href) or str(item.get("label") or "Link")
+        link_anchors.append(
+            f'<a href="{esc(href)}" target="_blank" rel="noopener noreferrer">{esc(display_text)}</a>'
+        )
+    contact_html = " | ".join(contact_primary)
+    links_html = " | ".join(link_anchors)
     summary = esc(sections["summary"])
     skill_categories = sections.get("skill_categories") or []
     if skill_categories:
@@ -666,14 +684,15 @@ def build_master_resume_print_html(profile: UserProfile) -> str:
 <style>
   @page {{ size: letter; margin: 0.5in 0.6in; }}
   * {{ box-sizing: border-box; }}
-  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: #1c1917; margin: 0 auto; max-width: 8.5in; padding: 24px 32px; line-height: 1.4; font-size: 10.5pt; }}
+  body {{ font-family: Arial, Helvetica, "Liberation Sans", sans-serif; color: #1c1917; margin: 0 auto; max-width: 8.5in; padding: 24px 32px; line-height: 1.4; font-size: 10.5pt; }}
   .toolbar {{ display: flex; justify-content: flex-end; margin-bottom: 16px; }}
   .print-btn {{ background: {accent_css}; color: #fff; border: none; border-radius: 6px; padding: 8px 14px; font-weight: 600; cursor: pointer; font-size: 12px; }}
   header {{ padding-bottom: 8px; margin-bottom: 12px; }}
-  h1 {{ margin: 0 0 3px 0; font-size: 20pt; letter-spacing: -0.02em; color: {accent_css}; }}
+  h1 {{ margin: 0 0 3px 0; font-size: 20pt; letter-spacing: normal; color: {accent_css}; }}
   .contact {{ font-size: 9.5pt; color: #1c1917; }}
-  .contact a {{ color: #1c1917; text-decoration: none; }}
-  .contact a:hover {{ text-decoration: underline; }}
+  .contact-links {{ font-size: 9.5pt; color: #1c1917; margin-top: 2px; }}
+  .contact a, .contact-links a {{ color: #1c1917; text-decoration: none; }}
+  .contact a:hover, .contact-links a:hover {{ text-decoration: underline; }}
   .headline {{ font-size: 10.5pt; color: #1c1917; font-weight: 700; margin: 0 0 3px 0; }}
   h2 {{ font-size: 11.5pt; font-weight: 700; color: {accent_css}; padding-bottom: 2px; margin: 14px 0 6px 0; }}
   .block {{ margin-bottom: 10px; page-break-inside: avoid; }}
@@ -687,7 +706,7 @@ def build_master_resume_print_html(profile: UserProfile) -> str:
   @media print {{ .toolbar {{ display: none; }} body {{ padding: 0; max-width: none; }} }}
 </style></head><body>
   <div class="toolbar"><button class="print-btn" onclick="window.print()">Print / Save as PDF</button></div>
-  <header><h1>{full_name}</h1>{('<p class="headline">' + headline + '</p>') if headline else ''}<div class="contact">{contact_html}</div></header>
+  <header><h1>{full_name}</h1>{('<p class="headline">' + headline + '</p>') if headline else ''}{('<div class="contact">' + contact_html + '</div>') if contact_html else ''}{('<div class="contact-links">' + links_html + '</div>') if links_html else ''}</header>
   {"<section><h2>Professional Summary</h2><p>" + summary + "</p></section>" if summary else ""}
   {"<section><h2>Core Skills</h2>" + skills_html + "</section>" if skills_html else ""}
   {"<section><h2>Professional Experience</h2>" + "".join(exp_html) + "</section>" if exp_html else ""}

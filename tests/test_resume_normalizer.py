@@ -8,8 +8,14 @@ os.environ["DATABASE_URL"] = os.getenv("DATABASE_URL", "sqlite:///./test_cliff.d
 
 from docx import Document
 
+from master_resume import build_master_resume_docx, build_master_resume_print_html
 from models import TailoredResume, UserProfile
-from resume_builder import build_resume_docx, build_resume_print_html
+from resume_builder import (
+    build_resume_docx,
+    build_resume_print_html,
+    format_ats_link_text,
+    normalize_href,
+)
 from resume_normalizer import (
     compute_total_experience_years,
     enforce_recency_bullet_budget,
@@ -305,6 +311,79 @@ class ResumeNormalizerTestCase(unittest.TestCase):
         self.assertEqual(length_issues[0]["category_label"], "Length")
         self.assertEqual(length_issues[0]["fix_type"], "llm_condense")
         self.assertEqual(length_issues[0]["target_path"], "experience[0].bullets")
+
+    def test_ats_visible_links_schemeless_normalization_and_tailored_company_html(self):
+        # 1. Scheme-less URLs normalize cleanly; unsafe schemes are rejected
+        self.assertEqual(normalize_href("linkedin.com/in/jane-doe/"), "https://linkedin.com/in/jane-doe/")
+        self.assertEqual(normalize_href("www.github.com/janedoe"), "https://www.github.com/janedoe")
+        self.assertEqual(normalize_href("javascript:alert(1)"), "")
+        self.assertEqual(format_ats_link_text("https://www.linkedin.com/in/jane-doe/"), "linkedin.com/in/jane-doe")
+        self.assertEqual(format_ats_link_text("mailto:jane@example.com"), "jane@example.com")
+
+        # 2. Master resume exports render visible ATS-parseable URLs even for scheme-less inputs
+        profile = UserProfile(
+            id=1,
+            full_name="Jane Doe",
+            email="jane@example.com",
+            phone="555-0199",
+            location="New York, NY",
+            linkedin_url="linkedin.com/in/jane-doe/",
+            github_url="",
+            resume_sections={
+                "links": [
+                    {"label": "LinkedIn", "url": "linkedin.com/in/jane-doe/"},
+                    {"label": "GitHub", "url": "www.github.com/janedoe"},
+                    {"label": "Bad", "url": "javascript:alert(1)"},
+                ],
+                "summary": "Staff software engineer.",
+                "education": [],
+                "projects": [],
+                "certifications": [],
+                "languages": [],
+            },
+        )
+        master_docx = Document(io.BytesIO(build_master_resume_docx(profile)))
+        docx_xml_text = "".join(master_docx.element.body.itertext())
+        self.assertIn("linkedin.com/in/jane-doe", docx_xml_text)
+        self.assertIn("github.com/janedoe", docx_xml_text)
+        self.assertNotIn("javascript:", docx_xml_text)
+
+        master_html = build_master_resume_print_html(profile)
+        self.assertIn('<div class="contact">New York, NY | jane@example.com | 555-0199</div>', master_html)
+        self.assertIn('<a href="https://linkedin.com/in/jane-doe/"', master_html)
+        self.assertIn(">linkedin.com/in/jane-doe</a>", master_html)
+        self.assertIn(">github.com/janedoe</a>", master_html)
+        self.assertNotIn("letter-spacing: -0.02em", master_html)
+        self.assertNotIn("javascript:", master_html)
+
+        # 3. Tailored resume Print-HTML includes company name and falls back to resume_sections.links
+        profile_links_only = UserProfile(
+            id=2,
+            full_name="Jane Doe",
+            email="jane@example.com",
+            phone="555-0199",
+            linkedin_url="",
+            resume_sections={"links": [{"label": "LinkedIn", "url": "linkedin.com/in/jane-doe"}]},
+        )
+        record = TailoredResume(
+            id=9,
+            job_title="Staff Engineer",
+            company="The Agency Fund",
+            tailored_summary="Distributed systems leader.",
+            tailored_experience=[
+                {
+                    "role": "Principal Engineer",
+                    "company": "Acme Corp",
+                    "period": "Jan 2023 – Present",
+                    "bullets": ["Scaled inference pipeline 4x."],
+                }
+            ],
+            highlighted_skills=["Python", "Kubernetes"],
+        )
+        tailored_html = build_resume_print_html(profile_links_only, record)
+        self.assertIn("<strong>Acme Corp</strong>", tailored_html)
+        self.assertIn('<a href="https://linkedin.com/in/jane-doe"', tailored_html)
+        self.assertIn(">linkedin.com/in/jane-doe</a>", tailored_html)
 
 
 if __name__ == "__main__":
