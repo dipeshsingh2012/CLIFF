@@ -47,7 +47,7 @@
         "*://*.myworkdayjobs.com/*",
         "*://*.myworkday.com/*"
       ],
-      "js": ["content-scraper.js"],
+      "js": ["ats-selectors.js", "cliff-dock.js", "content-scraper.js"],
       "run_at": "document_idle"
     },
     {
@@ -60,7 +60,7 @@
         "*://*/*apply*",
         "*://*/*application*"
       ],
-      "js": ["content-autofill.js"],
+      "js": ["ats-selectors.js", "cliff-dock.js", "content-autofill.js"],
       "run_at": "document_idle"
     },
     {
@@ -68,7 +68,7 @@
         "*://*.myworkdayjobs.com/*",
         "*://*.myworkday.com/*"
       ],
-      "js": ["content-workday.js"],
+      "js": ["ats-selectors.js", "cliff-dock.js", "content-workday.js"],
       "run_at": "document_idle"
     }
   ]

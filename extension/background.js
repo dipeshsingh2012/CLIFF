@@ -11,8 +11,8 @@ async function resolveApiBase() {
   try {
     const res = await fetch(`${LOCAL_API_BASE}/health`, { signal: controller.signal });
     if (res.ok) return LOCAL_API_BASE;
-  } catch {
-    // Local backend not running; fall back to Cloud Run
+  } catch (err) {
+    console.debug("[CLIFF Background] Local backend unavailable, falling back to Cloud Run:", err?.message || err);
   } finally {
     clearTimeout(timeout);
   }
@@ -138,6 +138,75 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         sendResponse({ success: false, error: err.message });
       });
     return true; // Keep message channel open for async response
+  }
+
+  if (request.action === "fetch_profile") {
+    resolveApiBase()
+      .then((apiBase) => fetch(`${apiBase}/profile`))
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        sendResponse({ success: true, data });
+      })
+      .catch((err) => {
+        console.warn("[CLIFF Background] Fetch profile error:", err);
+        sendResponse({ success: false, error: err?.message || String(err) });
+      });
+    return true;
+  }
+
+  if (request.action === "draft_answer") {
+    resolveApiBase()
+      .then((apiBase) =>
+        fetch(`${apiBase}/ai/draft-answer`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(request.payload || {})
+        })
+      )
+      .then(async (res) => {
+        const rawText = await res.text();
+        let parsed = null;
+        try {
+          parsed = rawText ? JSON.parse(rawText) : null;
+        } catch {
+          parsed = null;
+        }
+        if (!res.ok) {
+          const msg = parsed?.message || parsed?.detail || rawText || `HTTP ${res.status}`;
+          sendResponse({
+            success: false,
+            status: res.status,
+            error: msg,
+            errorData: parsed,
+          });
+          return;
+        }
+        sendResponse({ success: true, data: parsed });
+      })
+      .catch((err) => {
+        console.warn("[CLIFF Background] Draft answer error:", err);
+        sendResponse({ success: false, status: 0, error: err.message, errorData: null });
+      });
+    return true;
+  }
+
+  if (request.action === "send_draft_feedback") {
+    const traceId = encodeURIComponent(request.traceId || "");
+    resolveApiBase()
+      .then((apiBase) =>
+        fetch(`${apiBase}/logs/${traceId}/feedback`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(request.payload || {})
+        })
+      )
+      .then((res) => sendResponse({ success: res.ok }))
+      .catch((err) => {
+        console.warn("[CLIFF Background] Feedback error:", err);
+        sendResponse({ success: false, error: err.message });
+      });
+    return true;
   }
 });
 

@@ -165,6 +165,110 @@
       color: #2dd4bf;
       font-size: 11px;
     }
+
+    .quality-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px solid #1e293b;
+      font-size: 11px;
+      color: #94a3b8;
+    }
+    .quality-toggle {
+      display: inline-flex;
+      background: #020617;
+      border: 1px solid #334155;
+      border-radius: 6px;
+      overflow: hidden;
+    }
+    .quality-opt {
+      background: transparent;
+      border: none;
+      color: #94a3b8;
+      padding: 3px 8px;
+      font-size: 10px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .quality-opt.active {
+      background: #14b8a6;
+      color: #022c22;
+    }
+    details.debug-drawer summary {
+      cursor: pointer;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #94a3b8;
+    }
+    details.debug-drawer summary::-webkit-details-marker { display: none; }
+    .debug-warn {
+      margin-top: 8px;
+      padding: 8px;
+      border-radius: 8px;
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      color: #fbbf24;
+      font-size: 11px;
+    }
+    .manual-jd-box {
+      width: 100%;
+      margin-top: 6px;
+      min-height: 54px;
+      background: #020617;
+      border: 1px solid #334155;
+      border-radius: 6px;
+      color: #f8fafc;
+      font-size: 10px;
+      padding: 6px;
+      resize: vertical;
+      font-family: inherit;
+    }
+    .debug-list {
+      margin-top: 8px;
+      max-height: 170px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .debug-item {
+      background: #020617;
+      border: 1px solid #1e293b;
+      border-radius: 8px;
+      padding: 7px 8px;
+      font-size: 10px;
+    }
+    .debug-item-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 3px;
+    }
+    .debug-badge {
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 9px;
+      font-weight: 700;
+    }
+    .badge-ok { background: rgba(16, 185, 129, 0.16); color: #34d399; }
+    .badge-warn { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
+    .badge-err { background: rgba(239, 68, 68, 0.16); color: #f87171; }
+    .debug-meta { color: #94a3b8; line-height: 1.35; }
+    .debug-actions {
+      display: flex;
+      gap: 6px;
+      margin-top: 8px;
+    }
   </style>
 </head>
 <body>
@@ -227,6 +331,40 @@
       <div id="preview-title" class="preview-title"></div>
       <div id="preview-company" class="preview-company"></div>
     </div>
+
+    <div class="quality-row">
+      <span>AI Draft Quality</span>
+      <div class="quality-toggle" role="group" aria-label="AI Draft Quality Mode">
+        <button id="btn-quality-balanced" type="button" class="quality-opt active">Balanced</button>
+        <button id="btn-quality-pro" type="button" class="quality-opt">Pro</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Collapsible Activity / Debug Logs Drawer -->
+  <div class="card">
+    <details id="debug-drawer" class="debug-drawer">
+      <summary>
+        <span>Activity / Debug Logs</span>
+        <span id="debug-count-pill" style="font-size: 10px; color: #2dd4bf;">0 events</span>
+      </summary>
+
+      <div id="missing-jd-warning" class="debug-warn" style="display: none;">
+        <div><strong>⚠️ Missing JD (0 chars):</strong> Paste the job description below for stronger resume matching.</div>
+        <textarea id="manual-jd-input" class="manual-jd-box" placeholder="Paste job description text for this tab..."></textarea>
+        <button id="btn-save-manual-jd" type="button" class="btn btn-secondary" style="margin-top: 6px; padding: 5px 8px; font-size: 10px;">
+          Save JD for Active Tab
+        </button>
+      </div>
+
+      <div id="debug-log-list" class="debug-list"></div>
+
+      <div class="debug-actions">
+        <button id="btn-copy-debug-json" type="button" class="btn btn-secondary" style="padding: 6px 8px; font-size: 10px;">
+          📋 Copy Debug JSON
+        </button>
+      </div>
+    </details>
   </div>
 
   <!-- Background Session Sync Card -->

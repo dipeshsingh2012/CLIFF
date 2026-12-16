@@ -216,7 +216,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         const dur = (performance.now() - tStart).toFixed(1);
         logPopup("info", `Autofill completed in ${dur}ms: Injected ${count} form fields`, response);
 
-        btnAutofill.innerHTML = `<span>✓ Injected ${count} Fields!</span>`;
+        btnAutofill.textContent = `✓ Injected ${count} Fields!`;
         btnAutofill.style.background = "#10b981";
       } catch (err) {
         const dur = (performance.now() - tStart).toFixed(1);
@@ -268,5 +268,174 @@ document.addEventListener("DOMContentLoaded", async () => {
       });
     });
   }
+
+  // 6. Draft Quality Mode Toggle (Balanced vs Pro)
+  const btnQualityBalanced = document.getElementById("btn-quality-balanced");
+  const btnQualityPro = document.getElementById("btn-quality-pro");
+
+  function renderQualityMode(mode) {
+    const isPro = mode === "pro";
+    btnQualityBalanced?.classList.toggle("active", !isPro);
+    btnQualityPro?.classList.toggle("active", isPro);
+  }
+
+  chrome.storage.local.get(["cliff_quality_mode"], (res) => {
+    renderQualityMode(res?.cliff_quality_mode === "pro" ? "pro" : "balanced");
+  });
+
+  btnQualityBalanced?.addEventListener("click", () => {
+    chrome.storage.local.set({ cliff_quality_mode: "balanced" });
+    renderQualityMode("balanced");
+  });
+  btnQualityPro?.addEventListener("click", () => {
+    chrome.storage.local.set({ cliff_quality_mode: "pro" });
+    renderQualityMode("pro");
+  });
+
+  // 7. Activity / Debug Logs Drawer + Manual JD Fallback
+  const debugCountPill = document.getElementById("debug-count-pill");
+  const missingJdWarning = document.getElementById("missing-jd-warning");
+  const manualJdInput = document.getElementById("manual-jd-input");
+  const btnSaveManualJd = document.getElementById("btn-save-manual-jd");
+  const debugLogList = document.getElementById("debug-log-list");
+  const btnCopyDebugJson = document.getElementById("btn-copy-debug-json");
+
+  let latestLogsCache = [];
+
+  function canonicalizePopupUrl(rawUrl) {
+    try {
+      const u = new URL(rawUrl);
+      const cleanPath = u.pathname.replace(/\/application\/?$/i, "").replace(/\/+$/, "");
+      return `${u.origin}${cleanPath}`;
+    } catch (err) {
+      logPopup("warn", "Failed to canonicalize popup URL", err?.message || err);
+      return (rawUrl || "").split("?")[0].split("#")[0];
+    }
+  }
+
+  function renderActivityLogs(logs, manualMap) {
+    latestLogsCache = Array.isArray(logs) ? logs : [];
+    const canonicalTabUrl = canonicalizePopupUrl(currentUrl);
+    const hasManualJd = Boolean(manualMap && manualMap[canonicalTabUrl]);
+    const latest = latestLogsCache[0];
+    const shouldWarnMissingJd =
+      !hasManualJd && ((latest && latest.jd_char_count === 0) || (latestLogsCache.length === 0 && atsSection.style.display === "block"));
+
+    if (missingJdWarning) {
+      missingJdWarning.style.display = shouldWarnMissingJd ? "block" : "none";
+    }
+    if (debugCountPill) {
+      const latestIsErr = latest && (latest.provider === "vertex_error" || latest.injection_status === "vertex_error");
+      const warnSuffix = latestIsErr
+        ? " • ⚠️ Error"
+        : latest && latest.jd_char_count === 0
+          ? " • ⚠️ 0 JD"
+          : "";
+      debugCountPill.textContent = `${latestLogsCache.length} event${latestLogsCache.length === 1 ? "" : "s"}${warnSuffix}`;
+    }
+    if (!debugLogList) return;
+    debugLogList.replaceChildren();
+
+    if (latestLogsCache.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "debug-meta";
+      empty.textContent = "No AI drafts recorded yet. Click 'Draft Answer with CLIFF AI' on an ATS form.";
+      debugLogList.appendChild(empty);
+      return;
+    }
+
+    latestLogsCache.slice(0, 15).forEach((entry) => {
+      const card = document.createElement("div");
+      card.className = "debug-item";
+
+      const top = document.createElement("div");
+      top.className = "debug-item-top";
+
+      const qSpan = document.createElement("span");
+      qSpan.style.cssText = "color:#f8fafc;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:190px;";
+      qSpan.textContent = entry.question_label || "Question";
+
+      const isErr = entry.provider === "vertex_error" || entry.injection_status === "vertex_error";
+      const statusBadge = document.createElement("span");
+      const status = isErr ? "vertex_error" : (entry.injection_status || "success");
+      statusBadge.className = `debug-badge ${
+        status === "success" ? "badge-ok" : status === "missing_jd" ? "badge-warn" : "badge-err"
+      }`;
+      statusBadge.textContent = status;
+      top.append(qSpan, statusBadge);
+
+      const meta1 = document.createElement("div");
+      meta1.className = "debug-meta";
+      const totalMs = Math.round((entry.extract_latency_ms || 0) + (entry.draft_latency_ms || 0));
+      const actualModel = entry.actual_draft_model || entry.draft_model || (isErr ? "vertex_error" : "unknown");
+      const srcTag = entry.jd_source ? ` (${entry.jd_source})` : "";
+      meta1.textContent = `${actualModel} • ${totalMs}ms • JD ${entry.jd_char_count ?? 0}c${srcTag}${entry.match_cache_hit ? " • cache hit" : ""}`;
+
+      card.append(top, meta1);
+
+      if (isErr && entry.error_message) {
+        const errLine = document.createElement("div");
+        errLine.className = "debug-meta";
+        errLine.style.color = "#f87171";
+        errLine.textContent = `Error: ${entry.error_message}`;
+        card.appendChild(errLine);
+      } else {
+        const meta2 = document.createElement("div");
+        meta2.className = "debug-meta";
+        meta2.style.color = "#2dd4bf";
+        meta2.textContent = entry.matched_project ? `Matched: ${entry.matched_project}` : (entry.company_hook || "Grounded in resume");
+        card.appendChild(meta2);
+      }
+
+      if (Array.isArray(entry.lint_warnings) && entry.lint_warnings.length > 0) {
+        const warnLine = document.createElement("div");
+        warnLine.className = "debug-meta";
+        warnLine.style.color = "#fbbf24";
+        warnLine.textContent = `Lint: ${entry.lint_warnings.join("; ")}`;
+        card.appendChild(warnLine);
+      }
+      if (Array.isArray(entry.selector_warnings) && entry.selector_warnings.length > 0) {
+        const selWarn = document.createElement("div");
+        selWarn.className = "debug-meta";
+        selWarn.style.color = "#f59e0b";
+        selWarn.textContent = `Selectors: ${entry.selector_warnings.join(", ")}`;
+        card.appendChild(selWarn);
+      }
+      debugLogList.appendChild(card);
+    });
+  }
+
+  chrome.storage.local.get(["cliff_draft_activity_logs", "cliff_manual_jds"], (res) => {
+    renderActivityLogs(res?.cliff_draft_activity_logs || [], res?.cliff_manual_jds || {});
+  });
+
+  btnSaveManualJd?.addEventListener("click", () => {
+    const pasted = (manualJdInput?.value || "").trim();
+    if (pasted.length < 20) return;
+    const key = canonicalizePopupUrl(currentUrl);
+    chrome.storage.local.get(["cliff_manual_jds"], (res) => {
+      const map = (res && typeof res.cliff_manual_jds === "object" && res.cliff_manual_jds) || {};
+      map[key] = pasted.slice(0, 12000);
+      chrome.storage.local.set({ cliff_manual_jds: map }, () => {
+        btnSaveManualJd.textContent = "✓ JD Saved for Active Tab";
+        setTimeout(() => {
+          btnSaveManualJd.textContent = "Save JD for Active Tab";
+        }, 2000);
+      });
+    });
+  });
+
+  btnCopyDebugJson?.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(latestLogsCache, null, 2));
+      btnCopyDebugJson.textContent = "✓ Copied Debug JSON";
+      setTimeout(() => {
+        btnCopyDebugJson.textContent = "📋 Copy Debug JSON";
+      }, 2000);
+    } catch (err) {
+      logPopup("warn", "Clipboard copy failed", err?.message || err);
+      btnCopyDebugJson.textContent = "Copy Failed";
+    }
+  });
 });
 

@@ -13,17 +13,16 @@
 
   function parseWorkdayApplications() {
     const applications = [];
+    const wdCfg = window.__CLIFF_ATS_SELECTORS__?.ATS_SELECTORS?.workday;
+    const rowSel = (wdCfg?.applicationRowSelectors || ['[data-automation-id="applicationRow"]']).join(", ");
+    const titleSel = (wdCfg?.applicationTitleSelectors || ['[data-automation-id="jobTitle"]', "h3", "a"]).join(", ");
+    const statusSel = (wdCfg?.applicationStatusSelectors || ['[data-automation-id="applicationStatus"]']).join(", ");
 
-    // Workday candidate home / application table selectors
-    const appRows = document.querySelectorAll(
-      '[data-automation-id="compositeHeader"], [data-automation-id="applicationRow"], .workday-application-card, [data-automation-id="myApplication"]'
-    );
-
+    const appRows = document.querySelectorAll(rowSel);
     if (appRows.length > 0) {
       appRows.forEach((row) => {
-        const titleEl = row.querySelector('[data-automation-id="jobTitle"], h3, a');
-        const statusEl = row.querySelector('[data-automation-id="applicationStatus"], .css-1n97z65, [data-automation-id="status"]');
-
+        const titleEl = row.querySelector(titleSel);
+        const statusEl = row.querySelector(statusSel);
         if (titleEl && statusEl) {
           applications.push({
             title: titleEl.innerText.trim(),
@@ -34,10 +33,7 @@
         }
       });
     } else {
-      // General status detection on individual application page
-      const statusElement = document.querySelector(
-        '[data-automation-id="applicationStatus"], [data-automation-id="currentStatus"], .status-badge'
-      );
+      const statusElement = document.querySelector(statusSel);
       if (statusElement) {
         applications.push({
           title: document.title,
@@ -51,42 +47,19 @@
     return applications;
   }
 
-  // Inject small status pill
-  function injectWorkdaySyncBadge() {
-    if (document.getElementById("cliff-workday-sync-badge")) return;
-    const badge = document.createElement("div");
-    badge.id = "cliff-workday-sync-badge";
-    badge.style.cssText = `
-      position: fixed;
-      bottom: 16px;
-      left: 16px;
-      z-index: 999999;
-      background: #0f172a;
-      border: 1px solid #14b8a6;
-      border-radius: 10px;
-      padding: 6px 12px;
-      font-size: 11px;
-      font-weight: 600;
-      color: #2dd4bf;
-      box-shadow: 0 4px 12px rgba(0,0,0,0.3);
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    `;
-    badge.innerHTML = `
-      <span style="width: 7px; height: 7px; background: #34d399; border-radius: 50%; display: inline-block;"></span>
-      <span>CLIFF Session Sync Active</span>
-    `;
-    document.body.appendChild(badge);
+  // Show subtle green sync indicator on the unified CLIFF floating dock (no separate pill)
+  function registerWorkdaySyncIndicator() {
+    if (!window.__CLIFF_DOCK__) return;
+    window.__CLIFF_DOCK__.setStatusIndicator({
+      active: true,
+      tooltip: "CLIFF Workday Session Sync Active",
+    });
   }
 
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", () => {
-      injectWorkdaySyncBadge();
-    });
+    document.addEventListener("DOMContentLoaded", registerWorkdaySyncIndicator);
   } else {
-    injectWorkdaySyncBadge();
+    registerWorkdaySyncIndicator();
   }
 
   // Handle messages from background worker

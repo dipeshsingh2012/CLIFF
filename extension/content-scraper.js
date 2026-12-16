@@ -5,12 +5,9 @@
   const API_BASE = "https://cliff-backend-prod-gimnyg4ehq-uc.a.run.app/api";
 
   function detectSourcePlatform(hostname) {
-    const host = (hostname || "").toLowerCase();
-    if (host.includes("ashbyhq.com")) return "Ashby";
-    if (host.includes("greenhouse.io")) return "Greenhouse";
-    if (host.includes("lever.co")) return "Lever";
-    if (host.includes("myworkday")) return "Workday";
-    if (host.includes("linkedin.com")) return "LinkedIn";
+    if (window.__CLIFF_ATS_SELECTORS__) {
+      return window.__CLIFF_ATS_SELECTORS__.detectPlatform(hostname).label;
+    }
     return "Web";
   }
 
@@ -19,7 +16,8 @@
     try {
       const doc = new DOMParser().parseFromString(rawHtml, "text/html");
       return (doc.body?.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
-    } catch {
+    } catch (err) {
+      console.warn("[CLIFF Scraper] DOMParser failed, using tag-strip fallback:", err?.message || err);
       return rawHtml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
     }
   }
@@ -40,12 +38,13 @@
         return `${urlObj.origin}${cleanPath}`;
       }
       return `${urlObj.origin}${urlObj.pathname.replace(/\/+$/, "")}`;
-    } catch {
+    } catch (err) {
+      console.warn("[CLIFF Scraper] URL canonicalization failed:", err?.message || err);
       return jobUrl;
     }
   }
 
-  function extractAshbyFields() {
+  function extractAtsStructuredFields() {
     const out = {
       title: "",
       company: "",
@@ -56,43 +55,26 @@
       rawDescription: "",
       companyLogo: ""
     };
+    const selApi = window.__CLIFF_ATS_SELECTORS__;
+    if (!selApi) return out;
 
-    const heading =
-      document.querySelector("h1.ashby-job-posting-heading") ||
-      document.querySelector('h1[class*="job-posting-heading"]') ||
-      document.querySelector("main h1") ||
-      document.querySelector("h1");
-    if (heading?.innerText?.trim()) out.title = heading.innerText.trim();
+    const dom = selApi.extractJdFromDom(window.location.hostname);
+    out.title = dom.title || "";
+    out.company = dom.company || "";
+    out.rawDescription = dom.jd_text || "";
 
-    const logoImg =
-      document.querySelector('img[class*="ashby-job-posting-logo"]') ||
-      document.querySelector("header img[alt]") ||
-      document.querySelector("nav img[alt]");
-    if (logoImg) {
-      if (logoImg.src) out.companyLogo = logoImg.src;
-      if (logoImg.alt && !/logo/i.test(logoImg.alt.trim())) out.company = logoImg.alt.trim();
-    }
-
-    if (!out.company) {
-      const ogSite = document.querySelector('meta[property="og:site_name"]')?.content?.trim();
-      if (ogSite && !/ashby/i.test(ogSite)) out.company = ogSite;
-    }
-    if (!out.company) {
-      const segs = window.location.pathname.split("/").filter(Boolean);
-      if (segs.length > 0) {
-        try {
-          out.company = decodeURIComponent(segs[0]).replace(/[-_]+/g, " ").trim();
-        } catch {
-          out.company = segs[0];
-        }
+    const platformCfg = selApi.detectPlatform(window.location.hostname);
+    const logoHit = selApi.queryFirst(platformCfg.logoSelectors);
+    if (logoHit?.el) {
+      if (logoHit.el.src) out.companyLogo = logoHit.el.src;
+      if (!out.company && logoHit.el.alt && !/logo/i.test(logoHit.el.alt.trim())) {
+        out.company = logoHit.el.alt.trim();
       }
     }
 
-    const leftPane =
-      document.querySelector(".ashby-job-posting-left-pane") ||
-      document.querySelector('[class*="job-posting-left-pane"]');
-    if (leftPane) {
-      const sections = leftPane.querySelectorAll("div, section");
+    const leftPaneHit = selApi.queryFirst(platformCfg.leftPaneSelectors);
+    if (leftPaneHit?.el) {
+      const sections = leftPaneHit.el.querySelectorAll("div, section");
       for (const sec of sections) {
         const label = sec.querySelector("h2, h3, h4, dt")?.innerText?.trim()?.toLowerCase() || "";
         const val = sec.querySelector("p, dd")?.innerText?.trim() || "";
@@ -102,15 +84,6 @@
         else if (label.includes("employment type") && !out.employmentType) out.employmentType = val;
         else if (label.includes("compensation") && !out.salaryRange) out.salaryRange = val;
       }
-    }
-
-    const descEl =
-      document.querySelector(".ashby-job-posting-brief-description") ||
-      document.querySelector('[class*="job-posting-description"]') ||
-      document.querySelector('[role="tabpanel"]') ||
-      document.querySelector("main");
-    if (descEl?.innerText?.trim() && descEl.innerText.trim().length > 120) {
-      out.rawDescription = descEl.innerText.trim().slice(0, 12000);
     }
     return out;
   }
@@ -175,19 +148,19 @@
       // JSON-LD parsing optional fallback
     }
 
-    // A2. Dedicated Ashby ATS extraction (jobs.ashbyhq.com)
+    // A2. Centralized ATS extraction (Ashby, Greenhouse, Lever, Workday via ATS_SELECTORS)
     const sourcePlatform = detectSourcePlatform(window.location.hostname);
-    if (sourcePlatform === "Ashby") {
-      const ashby = extractAshbyFields();
-      if (!title && ashby.title) title = ashby.title;
-      if (!company && ashby.company) company = ashby.company;
-      if (!location && ashby.location) location = ashby.location;
-      if (!workplaceType && ashby.workplaceType) workplaceType = ashby.workplaceType;
-      if (!employmentType && ashby.employmentType) employmentType = ashby.employmentType;
-      if (!salaryRange && ashby.salaryRange) salaryRange = ashby.salaryRange;
-      if (!companyLogo && ashby.companyLogo) companyLogo = ashby.companyLogo;
-      if (ashby.rawDescription && ashby.rawDescription.length > rawDescription.length) {
-        rawDescription = ashby.rawDescription;
+    if (sourcePlatform !== "LinkedIn") {
+      const ats = extractAtsStructuredFields();
+      if (!title && ats.title) title = ats.title;
+      if (!company && ats.company) company = ats.company;
+      if (!location && ats.location) location = ats.location;
+      if (!workplaceType && ats.workplaceType) workplaceType = ats.workplaceType;
+      if (!employmentType && ats.employmentType) employmentType = ats.employmentType;
+      if (!salaryRange && ats.salaryRange) salaryRange = ats.salaryRange;
+      if (!companyLogo && ats.companyLogo) companyLogo = ats.companyLogo;
+      if (ats.rawDescription && ats.rawDescription.length > rawDescription.length) {
+        rawDescription = ats.rawDescription;
       }
     }
 
@@ -383,7 +356,11 @@
     // L. Try expanding "Show more" button if collapsed
     const showMoreBtn = detailPane.querySelector('button[aria-label*="Show more"], .jobs-description__footer-button, button.show-more-less-html__button');
     if (showMoreBtn) {
-      try { showMoreBtn.click(); } catch (e) {}
+      try {
+        showMoreBtn.click();
+      } catch (err) {
+        console.debug("[CLIFF Scraper] Expand 'Show more' click skipped:", err?.message || err);
+      }
     }
 
     // M. Description Selectors
@@ -449,145 +426,131 @@
     };
   }
 
-  function setBadgeDefaultContent(badge) {
-    badge.replaceChildren();
-    const icon = document.createElement("div");
-    icon.style.cssText = "width:24px;height:24px;border-radius:6px;background:#14b8a6;display:flex;align-items:center;justify-content:center;font-weight:bold;font-size:13px;color:#022c22;";
-    icon.textContent = "⚡";
-    const textWrap = document.createElement("div");
-    const heading = document.createElement("div");
-    heading.style.cssText = "font-size:12px;font-weight:700;color:#ffffff;line-height:1.2;";
-    heading.textContent = "Save to CLIFF";
-    const sub = document.createElement("div");
-    sub.style.cssText = "font-size:10px;color:#94a3b8;";
-    sub.textContent = `${detectSourcePlatform(window.location.hostname)} • AI Match & Pipeline`;
-    textWrap.append(heading, sub);
-    badge.append(icon, textWrap);
-  }
-
-  function setBadgeStatusContent(badge, message, color, includeDashboardLink = false) {
-    badge.replaceChildren();
-    const row = document.createElement("div");
-    row.style.cssText = "display:flex;align-items:center;gap:8px;";
-    const span = document.createElement("span");
-    span.style.cssText = `color:${color};font-size:12px;font-weight:600;`;
-    span.textContent = message;
-    row.appendChild(span);
-    if (includeDashboardLink) {
-      const link = document.createElement("a");
-      link.href = "http://localhost:5173";
-      link.target = "_blank";
-      link.rel = "noreferrer";
-      link.style.cssText = "color:#38bdf8;text-decoration:underline;font-size:11px;";
-      link.textContent = "Open Dashboard";
-      row.appendChild(link);
-    }
-    badge.appendChild(row);
-  }
-
-  // Inject a floating "⚡ Save to CLIFF" badge button on LinkedIn & ATS job pages
-  function injectFloatingCliffBadge() {
-    if (document.getElementById("cliff-floating-ingest-badge")) return;
-
-    const badge = document.createElement("div");
-    badge.id = "cliff-floating-ingest-badge";
-    badge.style.cssText = `
-      position: fixed;
-      bottom: 24px;
-      right: 24px;
-      z-index: 999999;
-      background: #0f172a;
-      color: #f8fafc;
-      border: 1px solid #14b8a6;
-      border-radius: 14px;
-      padding: 10px 16px;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      box-shadow: 0 10px 25px -5px rgba(20, 184, 166, 0.3), 0 8px 10px -6px rgba(0, 0, 0, 0.4);
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      cursor: pointer;
-      transition: all 0.2s ease;
-    `;
-
-    setBadgeDefaultContent(badge);
-
-    badge.onmouseenter = () => {
-      badge.style.transform = "translateY(-2px) scale(1.02)";
-      badge.style.borderColor = "#2dd4bf";
-    };
-    badge.onmouseleave = () => {
-      badge.style.transform = "none";
-      badge.style.borderColor = "#14b8a6";
-    };
-
-    badge.onclick = async () => {
-      const jobData = extractJobDetails();
-      setBadgeStatusContent(badge, "Analyzing & Ingesting...", "#2dd4bf");
-
-      // Send ingestion payload via background worker (not subject to webpage CORS)
-      const sendViaBackground = () => new Promise((resolve, reject) => {
-        if (!chrome.runtime?.sendMessage) {
-          return reject(new Error("chrome.runtime not available"));
+  function cacheJobContext(jobData, savedJobId = null) {
+    try {
+      if (!chrome?.storage?.local || !jobData?.url) return;
+      const jdText = String(jobData.raw_description || "").trim();
+      if (jdText.length < 80 && !savedJobId) return;
+      const key = canonicalizeJobUrl(jobData.url);
+      chrome.storage.local.get(["cliff_cached_jds"], (res) => {
+        if (chrome.runtime?.lastError) return;
+        const map = (res && typeof res.cliff_cached_jds === "object" && res.cliff_cached_jds) || {};
+        const prev = map[key] || {};
+        map[key] = {
+          job_id: savedJobId ?? prev.job_id ?? null,
+          title: jobData.title || prev.title || "",
+          company: jobData.company || prev.company || "",
+          jd_text: (jdText || prev.jd_text || "").slice(0, 12000),
+          job_url: key,
+          ats_domain: window.location.hostname,
+          cached_at: new Date().toISOString(),
+        };
+        const keys = Object.keys(map);
+        if (keys.length > 25) {
+          keys
+            .sort((a, b) => String(map[a]?.cached_at || "").localeCompare(String(map[b]?.cached_at || "")))
+            .slice(0, keys.length - 25)
+            .forEach((oldKey) => delete map[oldKey]);
         }
-        chrome.runtime.sendMessage({ action: "ingest_job", jobData }, (response) => {
-          if (chrome.runtime.lastError) {
-            return reject(new Error(chrome.runtime.lastError.message));
-          }
-          if (!response || !response.success) {
-            return reject(new Error(response?.error || "Ingestion failed"));
-          }
-          resolve(response.data);
-        });
+        chrome.storage.local.set({ cliff_cached_jds: map });
       });
-
-      try {
-        let result;
-        try {
-          result = await sendViaBackground();
-        } catch (bgErr) {
-          console.warn("[CLIFF] Background proxy failed, attempting direct fetch:", bgErr);
-          const response = await fetch(`${API_BASE}/jobs`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(jobData)
-          });
-          if (!response.ok) throw new Error("HTTP " + response.status);
-          result = await response.json();
-        }
-
-        const score = result.job?.match_score || result.intelligence?.match_score || 80;
-        setBadgeStatusContent(badge, `✓ Ingested (${score}% Match!)`, "#34d399", true);
-        badge.style.borderColor = "#34d399";
-      } catch (err) {
-        console.warn("[CLIFF] Ingest failed:", err);
-        setBadgeStatusContent(badge, `CLIFF Sync Failed: ${err.message || "Check Console"}`, "#f87171");
-        setTimeout(() => {
-          setBadgeDefaultContent(badge);
-        }, 3500);
-      }
-    };
-
-
-    document.body.appendChild(badge);
+    } catch (err) {
+      console.warn("[CLIFF Scraper] Failed to cache JD in chrome.storage:", err?.message || err);
+    }
   }
 
-  // Run on page load and observe DOM changes (for LinkedIn single page navigation)
+  async function handleSaveJob() {
+    const dock = window.__CLIFF_DOCK__;
+    const jobData = extractJobDetails();
+    cacheJobContext(jobData);
+    dock?.setActionBusy("save-job", "Saving...");
+
+    // Send ingestion payload via background worker (not subject to webpage CORS)
+    const sendViaBackground = () => new Promise((resolve, reject) => {
+      if (!chrome.runtime?.sendMessage) {
+        return reject(new Error("chrome.runtime not available"));
+      }
+      chrome.runtime.sendMessage({ action: "ingest_job", jobData }, (response) => {
+        if (chrome.runtime.lastError) {
+          return reject(new Error(chrome.runtime.lastError.message));
+        }
+        if (!response || !response.success) {
+          return reject(new Error(response?.error || "Ingestion failed"));
+        }
+        resolve(response.data);
+      });
+    });
+
+    try {
+      let result;
+      try {
+        result = await sendViaBackground();
+      } catch (bgErr) {
+        console.warn("[CLIFF] Background proxy failed, attempting direct fetch:", bgErr);
+        const response = await fetch(`${API_BASE}/jobs`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(jobData)
+        });
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        result = await response.json();
+      }
+
+      const savedJobId = result.job?.id ?? result.id ?? null;
+      if (savedJobId) {
+        cacheJobContext(jobData, savedJobId);
+      }
+      const score = result.job?.match_score || result.intelligence?.match_score || 80;
+      dock?.setActionBusy("save-job", "");
+      dock?.showToast(`✓ Saved (${score}% Match)`, {
+        color: "#34d399",
+        linkHref: "http://localhost:5173",
+        linkText: "Dashboard",
+        durationMs: 4500,
+      });
+    } catch (err) {
+      console.warn("[CLIFF] Ingest failed:", err);
+      dock?.setActionBusy("save-job", "");
+      dock?.showToast(`Sync failed: ${err.message || "Check console"}`, {
+        color: "#f87171",
+        durationMs: 3500,
+      });
+    }
+  }
+
+  // Register "Save Job" action in the unified CLIFF floating dock & cache JD for cross-tab autofill
+  function registerDockSaveAction() {
+    try {
+      cacheJobContext(extractJobDetails());
+    } catch (err) {
+      console.warn("[CLIFF Scraper] Initial JD cache extraction failed:", err?.message || err);
+    }
+    if (!window.__CLIFF_DOCK__) return;
+    window.__CLIFF_DOCK__.registerAction({
+      id: "save-job",
+      label: "Save Job",
+      primary: true,
+      order: 1,
+      onClick: handleSaveJob,
+    });
+  }
+
+  // Run on page load and observe DOM changes (for LinkedIn / ATS single-page navigation)
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", () => {
-      setTimeout(injectFloatingCliffBadge, 1500);
+      setTimeout(registerDockSaveAction, 800);
     });
   } else {
-    setTimeout(injectFloatingCliffBadge, 1500);
+    setTimeout(registerDockSaveAction, 800);
   }
 
-  // Re-check periodically when URL changes in single-page apps
+  // Re-check when URL changes in single-page apps
   let lastUrl = location.href;
   new MutationObserver(() => {
     const url = location.href;
     if (url !== lastUrl) {
       lastUrl = url;
-      setTimeout(injectFloatingCliffBadge, 1500);
+      setTimeout(registerDockSaveAction, 800);
     }
   }).observe(document, { subtree: true, childList: true });
 
@@ -595,6 +558,7 @@
   chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (request.action === "scrape_job") {
       const details = extractJobDetails();
+      cacheJobContext(details);
       sendResponse({ success: true, job: details });
     }
     return true;
