@@ -12,7 +12,16 @@ from typing import Generator
 from dotenv import load_dotenv
 from sqlalchemy import inspect as sa_inspect, text
 from sqlmodel import SQLModel, create_engine, Session, select
-from models import UserProfile, Job, JobIntelligence, ResumeUploadTask, JobLearningModule, TailoredResume
+from models import (
+    DraftGenerationLog,
+    Job,
+    JobIntelligence,
+    JobLearningModule,
+    JobMatchCache,
+    ResumeUploadTask,
+    TailoredResume,
+    UserProfile,
+)
 
 # Load backend/.env if present
 load_dotenv(Path(__file__).resolve().parent / ".env")
@@ -118,6 +127,46 @@ def _ensure_tailored_resume_columns() -> None:
         logger.warning("[Database] state=migration_check_skipped table=tailoredresume error=%s", exc)
 
 
+def _ensure_draft_pipeline_columns() -> None:
+    """Idempotently adds optional observability & job_id columns to draft pipeline tables."""
+    table_cols = {
+        "jobmatchcache": [("job_id", "INTEGER", "INTEGER")],
+        "draftgenerationlog": [
+            ("job_id", "INTEGER", "INTEGER"),
+            ("jd_source", "VARCHAR DEFAULT 'missing'", "TEXT DEFAULT 'missing'"),
+            ("provider", "VARCHAR DEFAULT 'vertex_gemini'", "TEXT DEFAULT 'vertex_gemini'"),
+            ("error_message", "TEXT", "TEXT"),
+        ],
+    }
+    try:
+        inspector = sa_inspect(engine)
+        dialect = engine.dialect.name
+        for table_name, specs in table_cols.items():
+            if not inspector.has_table(table_name):
+                continue
+            existing = {col["name"] for col in inspector.get_columns(table_name)}
+            for col_name, pg_type, sqlite_type in specs:
+                if col_name in existing:
+                    continue
+                with engine.begin() as conn:
+                    if dialect == "postgresql":
+                        conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {pg_type};"))
+                    else:
+                        conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {sqlite_type};"))
+                logger.info(
+                    "[Database] state=migrated table=%s added_column=%s dialect=%s",
+                    table_name,
+                    col_name,
+                    dialect,
+                )
+        if dialect == "postgresql" and inspector.has_table("draftgenerationlog"):
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE draftgenerationlog ALTER COLUMN extract_model DROP NOT NULL;"))
+                conn.execute(text("ALTER TABLE draftgenerationlog ALTER COLUMN draft_model DROP NOT NULL;"))
+    except Exception as exc:
+        logger.warning("[Database] state=migration_check_skipped table=draft_pipeline error=%s", exc)
+
+
 def create_db_and_tables():
     """Initializes database schema and ensures default user profile exists.
     
@@ -139,6 +188,7 @@ def create_db_and_tables():
         SQLModel.metadata.create_all(engine)
         _ensure_userprofile_columns()
         _ensure_tailored_resume_columns()
+        _ensure_draft_pipeline_columns()
         seed_default_profile_if_empty()
         logger.info("[Database] Database schema and tables verified successfully.")
     except Exception as e:
@@ -159,99 +209,22 @@ def seed_default_profile_if_empty():
             logger.info(f"[Database] Default profile check: found profile '{existing.full_name}' (ID: {existing.id}, {len(existing.skills or [])} skills). Seeding skipped.")
             return
 
-        logger.info("[Database] No UserProfile found. Seeding default Alex Rivera candidate profile.")
+        logger.info("[Database] No UserProfile found. Initializing empty candidate profile.")
         default_profile = UserProfile(
-            full_name="Alex Rivera",
-            email="alex.rivera@example.com",
-            phone="+1 (555) 234-5678",
-            linkedin_url="https://linkedin.com/in/alex-rivera-dev",
-            github_url="https://github.com/alexrivera",
-            portfolio_url="https://alexrivera.dev",
-            location="San Francisco, CA / Remote",
-            master_resume_text="""ALEX RIVERA
-San Francisco, CA | alex.rivera@example.com | (555) 234-5678 | linkedin.com/in/alex-rivera-dev | github.com/alexrivera
-
-SUMMARY
-Results-oriented Senior Full-Stack & AI Systems Engineer with 6+ years of experience designing and deploying scalable web applications, distributed backend microservices, and LLM-powered enterprise tooling. Proven track record of improving system latency by 45%, architecting fault-tolerant APIs in Python & TypeScript, and leading high-performing cross-functional teams.
-
-CORE SKILLS
-- Languages: Python, TypeScript, JavaScript, SQL, HTML5, CSS3, Go
-- Backend & Cloud: FastAPI, Node.js, Express, PostgreSQL, Redis, Docker, Kubernetes, AWS (ECS, Lambda, S3, RDS), Google Cloud
-- Frontend & UI: React, Next.js, Vite, Tailwind CSS, Redux Toolkit, Webpack, Responsive Design
-- AI & ML: Gemini API, OpenAI API, LangChain, RAG, Prompt Engineering, Vector Databases (Pinecone, ChromaDB, Qdrant)
-- DevOps & Tools: Git, CI/CD (GitHub Actions), Terraform, Linux, RESTful APIs, GraphQL, Agile/Scrum
-
-EXPERIENCE
-Staff Software Engineer | CloudVenture Labs | 2022 - Present
-- Architected and delivered an AI-driven automation platform handling 2.5M+ requests/day with 99.99% uptime using FastAPI and PostgreSQL.
-- Implemented RAG pipelines and semantic vector search decreasing customer query response times from 3.2s to 650ms.
-- Spearheaded modern frontend redevelopment in React 18, Vite, and Tailwind CSS, increasing user session engagement by 38%.
-- Mentored 7 junior and mid-level engineers, establishing engineering quality standards, CI/CD automated linting, and 88% test coverage.
-
-Senior Full Stack Engineer | Apex Financial Tech | 2019 - 2022
-- Engineered high-throughput microservices in Python and Node.js for real-time transaction reconciliation across 12 banking partners.
-- Designed dynamic financial dashboard using React, TypeScript, and WebSocket telemetry for 80,000 active institutional users.
-- Reduced database read latencies by 60% through strategic Redis caching and PostgreSQL query optimization.
-
-EDUCATION
-B.S. in Computer Science | University of California, Berkeley | 2015 - 2019
-""",
-            skills=[
-                "Python", "FastAPI", "TypeScript", "React", "Next.js", "Docker", "Kubernetes",
-                "AWS", "PostgreSQL", "SQLAlchemy", "Redis", "Tailwind CSS", "REST APIs",
-                "GraphQL", "OpenAI API", "Google Gemini API", "RAG", "Vector Databases",
-                "System Design", "CI/CD", "Git", "Microservices", "Node.js"
-            ],
-            experience_blocks=[
-                {
-                    "company": "CloudVenture Labs",
-                    "role": "Staff Software Engineer",
-                    "title": "Staff Software Engineer",
-                    "location": "San Francisco, CA",
-                    "start_date": "2022-03",
-                    "end_date": "Present",
-                    "skills_used": ["FastAPI", "PostgreSQL", "React", "Docker", "Kubernetes", "RAG"],
-                    "bullets": [
-                        "Architected enterprise AI automation platform using FastAPI, React, and PostgreSQL serving 2.5M+ daily requests.",
-                        "Decreased query latency by 80% via vector search and Redis caching.",
-                        "Led team of 7 engineers and drove CI/CD pipelines achieving 88% test coverage."
-                    ],
-                    "highlights": [
-                        "Architected enterprise AI automation platform using FastAPI, React, and PostgreSQL serving 2.5M+ daily requests.",
-                        "Decreased query latency by 80% via vector search and Redis caching.",
-                        "Led team of 7 engineers and drove CI/CD pipelines achieving 88% test coverage."
-                    ]
-                },
-                {
-                    "company": "Apex Financial Tech",
-                    "role": "Senior Full Stack Engineer",
-                    "title": "Senior Full Stack Engineer",
-                    "location": "San Francisco, CA",
-                    "start_date": "2019-06",
-                    "end_date": "2022-02",
-                    "skills_used": ["Python", "Node.js", "React", "TypeScript", "PostgreSQL", "Redis"],
-                    "bullets": [
-                        "Built high-throughput payment reconciliation microservices in Python and Node.js across 12 banking partners.",
-                        "Designed real-time React analytics dashboards with WebSocket telemetry for 80,000 active users.",
-                        "Reduced read latency by 60% via strategic Redis caching and query indexing."
-                    ],
-                    "highlights": [
-                        "Built high-throughput payment reconciliation microservices in Python and Node.js across 12 banking partners.",
-                        "Designed real-time React analytics dashboards with WebSocket telemetry for 80,000 active users.",
-                        "Reduced read latency by 60% via strategic Redis caching and query indexing."
-                    ]
-                }
-            ],
-            standard_answers={
-                "work_authorization": "Authorized to work in the United States without sponsorship.",
-                "requires_sponsorship": "No",
-                "notice_period": "2 weeks",
-                "expected_salary": "$175,000 - $195,000 USD",
-                "preferred_location": "Remote or Hybrid (San Francisco Bay Area)",
-                "why_us": "I admire your mission of building impactful, developer-friendly products at scale. My experience designing reliable distributed systems and AI workflows aligns directly with your technical goals."
-            }
+            full_name="",
+            email="",
+            phone="",
+            linkedin_url="",
+            github_url="",
+            portfolio_url="",
+            location="",
+            master_resume_text="",
+            skills=[],
+            experience_blocks=[],
+            resume_sections={},
+            standard_answers={},
         )
         session.add(default_profile)
         session.commit()
         session.refresh(default_profile)
-        logger.info(f"[Database] Default candidate profile successfully seeded: ID={default_profile.id}, name='{default_profile.full_name}', email='{default_profile.email}', skills_count={len(default_profile.skills)}, exp_blocks_count={len(default_profile.experience_blocks)}.")
+        logger.info("[Database] Initialized empty candidate profile: ID=%s", default_profile.id)

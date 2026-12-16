@@ -34,16 +34,45 @@ logger = logging.getLogger("cliff.ai")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
 GCP_PROJECT_ID = os.getenv("GCP_PROJECT_ID", "cliff-512020")
 GCP_REGION = os.getenv("GCP_REGION", "global")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3-flash")
-GEMINI_PRO_MODEL = os.getenv("GEMINI_PRO_MODEL", "gemini-3.1-pro")
+EXTRACT_MODEL = os.getenv("EXTRACT_MODEL") or os.getenv("GEMINI_MODEL") or "gemini-3-flash"
+DRAFT_MODEL = os.getenv("DRAFT_MODEL") or os.getenv("GEMINI_MODEL") or "gemini-3-flash"
+PRO_MODEL = os.getenv("PRO_MODEL") or os.getenv("GEMINI_PRO_MODEL") or "gemini-3.1-pro"
 USE_VERTEX_AI = os.getenv("USE_VERTEX_AI", "true").lower() in ("true", "1", "yes")
 
 _PRO_OPERATIONS = {
     "tailor_resume",
+    "refine_resume_bullet",
     "generate_cover_letter",
     "generate_job_learning_module",
     "review_master_resume_ai",
 }
+
+BANNED_AI_PHRASES = (
+    "i admire your mission",
+    "i am thrilled to apply",
+    "i was excited to see",
+    "impactful",
+    "at scale",
+    "aligns directly",
+    "delve",
+    "testament",
+    "fast-paced environment",
+    "leveraged",
+    "spearheaded",
+    "passionate about",
+    "cutting-edge",
+)
+
+HUMAN_TONE_RULES = (
+    "STRICT HUMAN-TONE & ANTI-CLICHE RULES:\n"
+    "- NEVER use any of these banned phrases (case-insensitive): "
+    + ", ".join(f'"{p}"' for p in BANNED_AI_PHRASES)
+    + ".\n"
+    "- Specificity over flattery: pair 1 concrete detail from the JD with 1 specific technical decision or metric from the candidate's resume.\n"
+    "- Write in a direct, peer-to-peer conversational tone—how a sharp engineer or operator explains their work over coffee.\n"
+    "- Vary sentence length and avoid repetitive 'In my previous role, I...' openers.\n"
+    "- NEVER invent metrics, employers, projects, or tools not explicitly present in the candidate's resume."
+)
 
 COMMON_HARD_SKILLS = [
     "Python", "JavaScript", "TypeScript", "Java", "C++", "C#", "Go", "Rust", "Ruby", "PHP", "Swift", "Kotlin", "Scala",
@@ -133,10 +162,159 @@ def _safe_parse_json(raw_text: str) -> Optional[dict]:
         repaired = re.sub(r"([0-9]|true|false|null|\"|\]|\})\s*\n\s*(\"|\{|\[)", r"\1,\n\2", no_trailing)
         try:
             return json.loads(repaired)
-        except Exception:
-            pass
+        except Exception as final_exc:
+            logger.warning("[AI Engine] state=json_repair_failed error=%s snippet=%s", final_exc, text[:120])
 
     return None
+
+
+def _extract_usage_counts(response: Any) -> tuple[int, int]:
+    """Safely extracts (prompt_token_count, candidates_token_count) from a GenAI response."""
+    usage = getattr(response, "usage_metadata", None)
+    if not usage:
+        return 0, 0
+    prompt_toks = int(getattr(usage, "prompt_token_count", 0) or 0)
+    cand_toks = int(getattr(usage, "candidates_token_count", 0) or 0)
+    return prompt_toks, cand_toks
+
+
+def _call_llm_json_with_telemetry(
+    prompt: str,
+    system_instruction: str = "",
+    operation: str = "ai_task",
+    response_schema: Optional[Type[BaseModel]] = None,
+    model_override: Optional[str] = None,
+    thinking_level: Optional[str] = None,
+    temperature: float = 0.2,
+    allow_heuristic_fallback: bool = True,
+) -> tuple[Optional[dict], Dict[str, Any]]:
+    """Unified LLM execution gateway returning (parsed_json, telemetry_dict)."""
+    requested_model = model_override or (
+        PRO_MODEL if operation in _PRO_OPERATIONS and PRO_MODEL != DRAFT_MODEL else DRAFT_MODEL
+    )
+    telemetry: Dict[str, Any] = {
+        "model": None,
+        "requested_model": requested_model,
+        "provider": "heuristic" if allow_heuristic_fallback else "vertex_error",
+        "error": None,
+        "latency_ms": 0.0,
+        "prompt_token_count": 0,
+        "candidates_token_count": 0,
+    }
+    client = get_genai_client()
+    if not client:
+        telemetry["error"] = (
+            f"Vertex AI client unavailable (USE_VERTEX_AI={USE_VERTEX_AI}, "
+            f"project={GCP_PROJECT_ID}, location={GCP_REGION})"
+        )
+        if allow_heuristic_fallback:
+            logger.info("[AI Engine] provider=heuristic operation=%s state=fallback reason=no_client", operation)
+        else:
+            logger.error(
+                "[AI Engine] provider=vertex_error operation=%s requested_model=%s error=%s",
+                operation,
+                requested_model,
+                telemetry["error"],
+            )
+        return None, telemetry
+
+    from google.genai import types
+    if model_override:
+        models_to_try = [model_override]
+    elif operation in _PRO_OPERATIONS and PRO_MODEL != DRAFT_MODEL:
+        models_to_try = [PRO_MODEL, DRAFT_MODEL]
+    else:
+        models_to_try = [DRAFT_MODEL]
+
+    last_error = "No response from Vertex AI Gemini"
+    total_duration_ms = 0.0
+    for model_name in models_to_try:
+        start_time = time.perf_counter()
+        try:
+            config_kwargs: Dict[str, Any] = {
+                "response_mime_type": "application/json",
+                "system_instruction": system_instruction or "You are CLIFF, an expert career intelligence AI. Return valid, well-formed JSON only.",
+                "temperature": temperature,
+            }
+            if response_schema is not None:
+                config_kwargs["response_schema"] = response_schema
+            if thinking_level:
+                config_kwargs["thinking_config"] = types.ThinkingConfig(
+                    thinking_level=thinking_level.upper()
+                )
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(**config_kwargs),
+            )
+            duration_ms = (time.perf_counter() - start_time) * 1000.0
+            total_duration_ms += duration_ms
+            prompt_toks, cand_toks = _extract_usage_counts(response)
+            if response.text:
+                parsed = _safe_parse_json(response.text)
+                if parsed is not None:
+                    if response_schema is not None:
+                        try:
+                            parsed = response_schema.model_validate(parsed).model_dump()
+                        except Exception as val_exc:
+                            logger.warning(
+                                "[AI Engine] provider=vertex_gemini model=%s operation=%s state=schema_validation_warning error=%s",
+                                model_name,
+                                operation,
+                                val_exc,
+                            )
+                    telemetry = {
+                        "model": model_name,
+                        "requested_model": requested_model,
+                        "provider": "vertex_gemini",
+                        "error": None,
+                        "latency_ms": round(duration_ms, 1),
+                        "prompt_token_count": prompt_toks,
+                        "candidates_token_count": cand_toks,
+                    }
+                    logger.info(
+                        "[AI Engine] provider=vertex_gemini model=%s operation=%s duration_ms=%.1f prompt_tokens=%s cand_tokens=%s",
+                        model_name,
+                        operation,
+                        duration_ms,
+                        prompt_toks,
+                        cand_toks,
+                    )
+                    return parsed, telemetry
+                last_error = f"JSON parse failed for model {model_name}"
+                logger.warning(
+                    "[AI Engine] provider=vertex_gemini model=%s operation=%s state=json_parse_failed snippet=%s",
+                    model_name,
+                    operation,
+                    response.text[:160],
+                )
+            else:
+                last_error = f"Empty response text from model {model_name}"
+        except Exception as exc:
+            duration_ms = (time.perf_counter() - start_time) * 1000.0
+            total_duration_ms += duration_ms
+            last_error = str(exc)
+            logger.warning(
+                "[AI Engine] provider=vertex_error model=%s operation=%s duration_ms=%.1f error=%s",
+                model_name,
+                operation,
+                duration_ms,
+                exc,
+            )
+
+    telemetry["latency_ms"] = round(total_duration_ms, 1)
+    telemetry["error"] = last_error
+    if allow_heuristic_fallback:
+        logger.info("[AI Engine] provider=heuristic operation=%s state=fallback", operation)
+    else:
+        logger.error(
+            "[AI Engine] provider=vertex_error operation=%s requested_model=%s duration_ms=%.1f error=%s",
+            operation,
+            requested_model,
+            total_duration_ms,
+            last_error,
+        )
+    return None, telemetry
 
 
 def _call_llm_json(
@@ -145,75 +323,14 @@ def _call_llm_json(
     operation: str = "ai_task",
     response_schema: Optional[Type[BaseModel]] = None,
 ) -> Optional[dict]:
-    """Unified LLM execution gateway.
-
-    Executes prompt against Google Vertex AI Gemini (routing high-reasoning tasks
-    to GEMINI_PRO_MODEL with automatic fallback to GEMINI_MODEL), enforcing native
-    Pydantic v2 structured outputs when `response_schema` is supplied, and falls
-    back to deterministic heuristics if unavailable.
-    """
-    client = get_genai_client()
-    if client:
-        from google.genai import types
-        models_to_try = (
-            [GEMINI_PRO_MODEL, GEMINI_MODEL]
-            if operation in _PRO_OPERATIONS and GEMINI_PRO_MODEL != GEMINI_MODEL
-            else [GEMINI_MODEL]
-        )
-        for model_name in models_to_try:
-            start_time = time.perf_counter()
-            try:
-                config_kwargs: Dict[str, Any] = {
-                    "response_mime_type": "application/json",
-                    "system_instruction": system_instruction or "You are CLIFF, an expert career intelligence AI. Return valid, well-formed JSON only.",
-                    "temperature": 0.2,
-                }
-                if response_schema is not None:
-                    config_kwargs["response_schema"] = response_schema
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(**config_kwargs),
-                )
-                duration_ms = (time.perf_counter() - start_time) * 1000.0
-                if response.text:
-                    parsed = _safe_parse_json(response.text)
-                    if parsed is not None:
-                        if response_schema is not None:
-                            try:
-                                parsed = response_schema.model_validate(parsed).model_dump()
-                            except Exception as val_exc:
-                                logger.warning(
-                                    "[AI Engine] provider=vertex_gemini model=%s operation=%s state=schema_validation_warning error=%s",
-                                    model_name,
-                                    operation,
-                                    val_exc,
-                                )
-                        logger.info(
-                            "[AI Engine] provider=vertex_gemini model=%s operation=%s duration_ms=%.1f",
-                            model_name,
-                            operation,
-                            duration_ms,
-                        )
-                        return parsed
-                    logger.warning(
-                        "[AI Engine] provider=vertex_gemini model=%s operation=%s state=json_parse_failed snippet=%s",
-                        model_name,
-                        operation,
-                        response.text[:160],
-                    )
-            except Exception as exc:
-                duration_ms = (time.perf_counter() - start_time) * 1000.0
-                logger.warning(
-                    "[AI Engine] provider=vertex_gemini model=%s operation=%s duration_ms=%.1f error=%s",
-                    model_name,
-                    operation,
-                    duration_ms,
-                    exc,
-                )
-
-    logger.info("[AI Engine] provider=heuristic operation=%s state=fallback", operation)
-    return None
+    """Unified LLM execution gateway returning parsed JSON or None for heuristic fallback."""
+    parsed, _ = _call_llm_json_with_telemetry(
+        prompt=prompt,
+        system_instruction=system_instruction,
+        operation=operation,
+        response_schema=response_schema,
+    )
+    return parsed
 
 
 def _heuristic_skill_extraction(text: str) -> Dict[str, Any]:
@@ -522,6 +639,7 @@ Instruction: {directive}
 STRICT GROUNDING RULES:
 - Do NOT invent new numbers, percentages, employers, or skills not supported by the original bullet or candidate's matched skills.
 - Output a single concise resume bullet (no leading bullet character or markdown).
+{HUMAN_TONE_RULES}
 
 Matched Candidate Skills: {json.dumps(matched_skills[:15])}
 Job Context Excerpt:
@@ -1131,92 +1249,54 @@ def generate_cover_letter(
 
     recruiter_context = f"Hiring Manager / Recruiter: {manager_name} ({manager_title})" if manager_name else "Hiring Manager: Not specified (address hiring team)"
 
+    experiences = user_profile.get("experience_blocks", [])[:5]
     prompt = f"""
-Write a high-converting, personalized Cover Letter and Recruiter Outreach message from {full_name} for the position "{job_title}" at "{company}".
+Write a personalized Cover Letter and Recruiter Outreach message from {full_name} for the position "{job_title}" at "{company}".
 Tone: {tone}
 {recruiter_context}
 
-Candidate Skills: {json.dumps(skills[:15])}
+{HUMAN_TONE_RULES}
+
+Candidate Skills: {json.dumps(skills[:20])}
+Candidate Work History (sole source of truth): {json.dumps(experiences)[:4000]}
 Job Description Context:
-\"\"\"{job_description[:2000]}\"\"\"
+\"\"\"{job_description[:2500]}\"\"\"
 
 Return a strict JSON object with:
 {{
   "subject_line": "Subject line for application / email",
   "cover_letter": "Full 3-4 paragraph cover letter formatted with salutation (use hiring manager's name if provided), hooks, proof of impact, and clear call to action",
   "recruiter_dm": "Short, punchy 3-sentence outreach message for LinkedIn InMail or connection request note addressing the recruiter personally if known",
-  "key_hooks": ["Hook 1 highlighting relevant impact", "Hook 2 highlighting mission alignment"]
+  "key_hooks": ["Hook 1 highlighting relevant impact", "Hook 2 highlighting role alignment"]
 }}
 """
     result = _call_llm_json(prompt, operation="generate_cover_letter")
     if not result:
-        top_skills = ", ".join(skills[:4]) if skills else "Python, FastAPI, React, and Cloud Architecture"
+        top_skills = ", ".join(skills[:4]) if skills else "software engineering"
+        top_exp = experiences[0] if experiences and isinstance(experiences[0], dict) else {}
+        top_role = str(top_exp.get("role") or top_exp.get("title") or "").strip()
+        top_comp = str(top_exp.get("company") or "").strip()
+        top_bullet = str((top_exp.get("bullets") or [""])[0]).strip().rstrip(".")
         salutation = f"Dear {manager_name}," if manager_name else f"Dear Hiring Team at {company},"
-        dm_greeting = f"Hi {manager_name.split()[0]}!" if manager_name else "Hi there!"
+        dm_greeting = f"Hi {manager_name.split()[0]}," if manager_name else "Hi there,"
+        proof_line = (
+            f"In my work as {top_role}{(' at ' + top_comp) if top_comp else ''}, {top_bullet}."
+            if top_role and top_bullet
+            else f"My recent work focuses on building reliable production software with {top_skills}."
+        )
         result = {
             "subject_line": f"Application for {job_title} - {full_name}",
-            "cover_letter": f"""{salutation}
-
-I am writing to express my strong interest in the {job_title} role at {company}. Having followed your recent growth and engineering innovations, I am eager to contribute my background in {top_skills} to help advance your product roadmap.
-
-Throughout my career, I have focused on designing resilient distributed systems and building modern, responsive user experiences. I architected enterprise services that scaled to millions of daily requests while reducing latency by over 45%. My approach blends hands-on technical rigor with cross-functional leadership, ensuring that engineering solutions directly drive product milestones.
-
-What excites me most about {company} is your commitment to high engineering standards and user-centric problem solving. I would welcome the opportunity to discuss how my technical expertise and passion for reliable systems can support your team's goals.
-
-Thank you for your time and consideration.
-
-Warm regards,
-{full_name}""",
-            "recruiter_dm": f"{dm_greeting} I noticed {company} is hiring for a {job_title}. With my strong background in {top_skills} and scaling distributed systems, I'd love to connect and learn more about your team's current focus areas.",
+            "cover_letter": (
+                f"{salutation}\n\n"
+                f"I'm reaching out about the {job_title} opening at {company}. {proof_line}\n\n"
+                f"I'd welcome a quick conversation about the technical priorities on your roadmap and how my background in {top_skills} can help.\n\n"
+                f"Best,\n{full_name}"
+            ),
+            "recruiter_dm": f"{dm_greeting} I saw {company} is hiring for {job_title}. {proof_line} Happy to share more details if helpful.",
             "key_hooks": [
-                f"Track record of scaling production systems with {skills[0] if skills else 'modern backends'} by 45%",
-                "Proven synergy between frontend performance and backend microservices"
+                proof_line,
+                f"Core technical overlap: {top_skills}",
             ]
-        }
-    return result
-
-
-def draft_ats_answer(question: str, job_context: str, user_profile: dict) -> Dict[str, Any]:
-    """Generates an authentic ATS application form response based on candidate preferences."""
-    full_name = user_profile.get("full_name", "Applicant")
-    skills = user_profile.get("skills", [])
-    standard_answers = user_profile.get("standard_answers", {})
-
-    prompt = f"""
-Candidate Name: {full_name}
-Candidate Background Skills: {json.dumps(skills[:15])}
-Standard Candidate Preferences: {json.dumps(standard_answers)}
-Job Context: \"\"\"{job_context[:1000]}\"\"\"
-
-The candidate is filling an ATS application form (Greenhouse/Lever/Workday) and encountered this question:
-Question: \"{question}\"
-
-Provide a concise, authentic, professional answer in first person ("I").
-Return a strict JSON object with:
-{{
-  "answer": "The drafted response (1-3 paragraphs or concise answer depending on question nature)",
-  "bullet_points": ["Optional key points included"],
-  "confidence_rating": "High" | "Medium"
-}}
-"""
-    result = _call_llm_json(prompt, operation="draft_ats_answer")
-    if not result:
-        q_lower = question.lower()
-        if "why" in q_lower and ("us" in q_lower or "company" in q_lower or "work" in q_lower):
-            ans = standard_answers.get("why_us", f"I am deeply impressed by your team's mission and engineering standards. My background in {', '.join(skills[:3]) if skills else 'software engineering'} directly matches your technical challenges, and I am excited to contribute to high-impact systems here.")
-        elif "salary" in q_lower or "compensation" in q_lower:
-            ans = standard_answers.get("expected_salary", "My target compensation is flexible depending on equity and benefits, in the range of $175,000 - $195,000 USD.")
-        elif "sponsorship" in q_lower or "authorized" in q_lower or "visa" in q_lower:
-            ans = standard_answers.get("work_authorization", "I am authorized to work in the United States without requiring sponsorship now or in the future.")
-        elif "notice" in q_lower or "start" in q_lower:
-            ans = standard_answers.get("notice_period", "I can start within 2 weeks of an offer.")
-        else:
-            ans = f"In my recent work, I have focused on building scalable, reliable software using {', '.join(skills[:3]) if skills else 'modern technologies'}. I approach engineering problems with a focus on maintainability, proactive cross-functional communication, and measurable user outcomes."
-
-        result = {
-            "answer": ans,
-            "bullet_points": ["Addresses question directly", "Tailored to candidate profile"],
-            "confidence_rating": "High"
         }
     return result
 

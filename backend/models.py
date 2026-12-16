@@ -144,3 +144,48 @@ class TailoredResume(SQLModel, table=True):
     version: int = Field(default=1)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class JobMatchCache(SQLModel, table=True):
+    """Caches Step-1 JD-to-Resume extraction per (user_id, job_id) or (user_id, job_url_hash, resume_fingerprint)."""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    user_id: int = Field(index=True)
+    job_id: Optional[int] = Field(default=None, foreign_key="job.id", index=True)
+    job_url_hash: str = Field(default="", index=True)
+    job_url: str = Field(default="")
+    resume_fingerprint: str = Field(index=True)
+    company_hook: Optional[str] = Field(default=None, sa_column=Column(Text))
+    role_challenge: str = Field(default="", sa_column=Column(Text))
+    matched_experiences: List[Dict[str, Any]] = Field(default=[], sa_column=Column(JSON))
+    extract_model: str = Field(default="")
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class DraftGenerationLog(SQLModel, table=True):
+    """End-to-end observability log for every ATS AI answer generation request."""
+    trace_id: str = Field(primary_key=True, index=True)
+    user_id: int = Field(index=True)
+    job_id: Optional[int] = Field(default=None, foreign_key="job.id", index=True)
+    job_url: str = Field(default="")
+    ats_domain: str = Field(default="")
+    jd_source: str = Field(default="missing")
+    provider: str = Field(default="vertex_gemini")
+    error_message: Optional[str] = Field(default=None, sa_column=Column(Text))
+    question_label: str = Field(default="", sa_column=Column(Text))
+    jd_char_count: int = Field(default=0)
+    resume_char_count: int = Field(default=0)
+    sibling_questions_count: int = Field(default=0)
+    match_cache_hit: bool = Field(default=False)
+    step1_extracted: Dict[str, Any] = Field(default={}, sa_column=Column(JSON))
+    drafted_text: str = Field(default="", sa_column=Column(Text))
+    lint_warnings: List[str] = Field(default=[], sa_column=Column(JSON))
+    extract_model: Optional[str] = Field(default=None)
+    draft_model: Optional[str] = Field(default=None)
+    extract_latency_ms: float = Field(default=0.0)
+    draft_latency_ms: float = Field(default=0.0)
+    prompt_token_count: int = Field(default=0)
+    candidates_token_count: int = Field(default=0)
+    feedback_action: Optional[str] = Field(default=None)
+    feedback_edited_text: Optional[str] = Field(default=None, sa_column=Column(Text))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

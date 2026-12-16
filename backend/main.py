@@ -20,13 +20,28 @@ from contextlib import asynccontextmanager
 import pypdf
 import docx
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, BackgroundTasks, Request
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from sqlmodel import Session, select
 from pydantic import BaseModel, ConfigDict, Field as PydanticField
 
-from models import UserProfile, Job, JobIntelligence, ResumeUploadTask, JobLearningModule, TailoredResume
+from models import (
+    UserProfile,
+    Job,
+    JobIntelligence,
+    ResumeUploadTask,
+    JobLearningModule,
+    TailoredResume,
+    JobMatchCache,
+    DraftGenerationLog,
+)
 from database import engine, create_db_and_tables, get_session
+from draft_pipeline import (
+    DraftPipelineError,
+    canonicalize_url_key,
+    draft_grounded_answer,
+    record_draft_feedback,
+)
 from resume_builder import (
     compute_resume_ats_score,
     upsert_tailored_resume,
@@ -47,7 +62,6 @@ from ai_engine import (
     parse_job_intelligence,
     tailor_resume,
     generate_cover_letter,
-    draft_ats_answer,
     generate_learning_roadmap,
     generate_job_learning_module,
     parse_resume_to_structured_profile,
@@ -491,8 +505,26 @@ class CoverLetterPayload(BaseModel):
 
 
 class DraftAnswerPayload(BaseModel):
-    question: str
-    job_context: Optional[str] = ""
+    model_config = ConfigDict(extra="forbid")
+    job_id: Optional[int] = PydanticField(default=None, ge=1)
+    question: Optional[str] = PydanticField(default=None, max_length=2000)
+    question_label: Optional[str] = PydanticField(default=None, max_length=2000)
+    job_context: Optional[str] = PydanticField(default="", max_length=6000)
+    sibling_questions: List[str] = PydanticField(default_factory=list, max_length=25)
+    max_chars: Optional[int] = PydanticField(default=None, ge=20, le=10000)
+    jd_text: Optional[str] = PydanticField(default="", max_length=20000)
+    company_name: Optional[str] = PydanticField(default="", max_length=300)
+    job_url: Optional[str] = PydanticField(default="", max_length=1000)
+    ats_domain: Optional[str] = PydanticField(default="", max_length=200)
+    quality_mode: Literal["balanced", "pro"] = "balanced"
+    used_stories: List[str] = PydanticField(default_factory=list, max_length=12)
+    jd_source: Optional[str] = PydanticField(default="unspecified", max_length=40)
+
+
+class DraftFeedbackPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["regenerate", "edited", "accepted"]
+    edited_text: Optional[str] = PydanticField(default=None, max_length=8000)
 
 
 class LearningRoadmapPayload(BaseModel):
@@ -600,12 +632,10 @@ def _commit_parsed_profile_and_rescore(session: Session, parsed_profile: Dict[st
         profile.phone = parsed_profile["phone"]
     if parsed_profile.get("location"):
         profile.location = parsed_profile["location"]
-    if parsed_profile.get("linkedin_url"):
-        profile.linkedin_url = parsed_profile["linkedin_url"]
-    if parsed_profile.get("github_url"):
-        profile.github_url = parsed_profile["github_url"]
-    if parsed_profile.get("portfolio_url"):
-        profile.portfolio_url = parsed_profile["portfolio_url"]
+    # Replace social URLs cleanly from parsed resume (avoid carrying stale values forward)
+    profile.linkedin_url = parsed_profile.get("linkedin_url") or ""
+    profile.github_url = parsed_profile.get("github_url") or ""
+    profile.portfolio_url = parsed_profile.get("portfolio_url") or ""
 
     profile.master_resume_text = raw_text
 
@@ -718,8 +748,8 @@ def update_user_profile(
     """Updates candidate profile fields and schedules asynchronous pipeline re-scoring."""
     profile = session.exec(select(UserProfile)).first()
     if not profile:
-        logger.info("[Profile] No profile existed during update; creating initial Alex Rivera candidate profile.")
-        profile = UserProfile(full_name="Alex Rivera", email="alex@example.com", phone="")
+        logger.info("[Profile] No profile existed during update; creating empty candidate profile.")
+        profile = UserProfile(full_name="", email="", phone="")
         session.add(profile)
 
     update_data = payload.model_dump(exclude_unset=True)
@@ -1751,10 +1781,10 @@ def export_tailored_resume(
 # ──────────────────────────────────────────────────────────────────────
 
 def _get_or_init_profile(session: Session) -> UserProfile:
-    """Returns the primary UserProfile, creating a baseline record if absent."""
+    """Returns the primary UserProfile, creating an empty record if absent."""
     profile = session.exec(select(UserProfile)).first()
     if not profile:
-        profile = UserProfile(full_name="Alex Rivera", email="alex@example.com", phone="")
+        profile = UserProfile(full_name="", email="", phone="")
         session.add(profile)
         session.commit()
         session.refresh(profile)
@@ -2042,6 +2072,10 @@ async def _execute_rebase_from_file(
     if not (profile.location or "").strip() and merged.get("location"):
         profile.location = merged["location"]
 
+    # Replace social URLs cleanly from merged links so stale URLs do not linger
+    profile.linkedin_url = ""
+    profile.github_url = ""
+    profile.portfolio_url = ""
     for link in merged.get("links") or []:
         lbl = str(link.get("label") or "").lower()
         if "linkedin" in lbl:
@@ -2149,26 +2183,137 @@ def api_cover_letter(payload: CoverLetterPayload, session: Session = Depends(get
     return result
 
 
+def _resolve_saved_job(session: Session, job_id: Optional[int], job_url: str) -> Optional[Job]:
+    """Resolves a saved Job DB record by job_id first, then exact or canonical URL match."""
+    if job_id is not None:
+        by_id = session.get(Job, job_id)
+        if by_id:
+            return by_id
+    if not job_url:
+        return None
+    norm_url = _canonicalize_job_url(job_url)
+    for candidate_url in (job_url, norm_url):
+        if not candidate_url:
+            continue
+        exact = session.exec(select(Job).where(Job.url == candidate_url)).first()
+        if exact:
+            return exact
+    target_key = canonicalize_url_key(job_url)
+    if not target_key:
+        return None
+    for row in session.exec(select(Job)).all():
+        if canonicalize_url_key(row.url) == target_key:
+            return row
+    return None
+
+
 @app.post("/api/ai/draft-answer")
 def api_draft_answer(payload: DraftAnswerPayload, session: Session = Depends(get_session)):
-    """Drafts authentic responses to custom ATS application questions."""
+    """Drafts grounded, cliché-free ATS application answers via Extract -> Draft Gemini chain."""
     start_time = time.perf_counter()
     profile = session.exec(select(UserProfile)).first()
     if not profile:
         logger.warning("[AI Draft Answer] User profile not found.")
         raise HTTPException(status_code=404, detail="Profile not found")
 
-    q_preview = (payload.question[:60] + "...") if len(payload.question) > 60 else payload.question
-    logger.info(f"[AI Draft Answer] Drafting answer for question: '{q_preview}' (ctx_len={len(payload.job_context or '')})")
-    result = draft_ats_answer(
-        question=payload.question,
-        job_context=payload.job_context or "",
-        user_profile=profile.model_dump()
-    )
+    question_label = (payload.question_label or payload.question or "").strip()
+    if not question_label:
+        raise HTTPException(status_code=422, detail="Either 'question' or 'question_label' is required.")
+
+    company_name = (payload.company_name or "").strip()
+    role_title = ""
+    job_url = (payload.job_url or "").strip()
+    scraped_jd = (payload.jd_text or "").strip()
+
+    # Primary source of truth: Saved Job DB record (by job_id or matching job_url)
+    tracked = _resolve_saved_job(session, payload.job_id, job_url)
+    resolved_job_id = tracked.id if tracked else payload.job_id
+    if tracked and (tracked.raw_description or "").strip():
+        jd_text = tracked.raw_description.strip()
+        company_name = (tracked.company or "").strip() or company_name
+        role_title = (tracked.title or "").strip()
+        jd_source = "saved_job_db"
+    elif scraped_jd:
+        jd_text = scraped_jd
+        if tracked:
+            company_name = (tracked.company or "").strip() or company_name
+            role_title = (tracked.title or "").strip()
+        jd_source = "dom_scrape"
+    elif payload.job_context and len(payload.job_context.strip()) > 160:
+        jd_text = payload.job_context.strip()
+        jd_source = "dom_scrape"
+    else:
+        jd_text = ""
+        if tracked:
+            company_name = (tracked.company or "").strip() or company_name
+            role_title = (tracked.title or "").strip()
+        jd_source = "missing"
+
+    try:
+        result = draft_grounded_answer(
+            session=session,
+            profile=profile,
+            question_label=question_label,
+            jd_text=jd_text,
+            company_name=company_name,
+            role_title=role_title,
+            job_id=resolved_job_id,
+            job_url=job_url or (tracked.url if tracked else ""),
+            ats_domain=(payload.ats_domain or "").strip(),
+            sibling_questions=payload.sibling_questions,
+            max_chars=payload.max_chars,
+            quality_mode=payload.quality_mode,
+            used_stories=payload.used_stories,
+            jd_source=jd_source,
+        )
+    except DraftPipelineError as exc:
+        duration_ms = (time.perf_counter() - start_time) * 1000.0
+        logger.error(
+            "[AI Draft Answer] state=vertex_error trace_id=%s duration_ms=%.1f jd_source=%s error=%s",
+            exc.trace_id,
+            duration_ms,
+            jd_source,
+            exc.message,
+        )
+        return JSONResponse(
+            status_code=502,
+            content={
+                "error_code": exc.error_code,
+                "provider": exc.provider,
+                "message": exc.message,
+                "trace_id": exc.trace_id,
+                "telemetry": exc.telemetry,
+            },
+        )
+
     duration_ms = (time.perf_counter() - start_time) * 1000.0
-    ans_words = len(result.get("answer", "").split())
-    logger.info(f"[AI Draft Answer] Completed in {duration_ms:.1f}ms: generated answer ({ans_words} words, confidence='{result.get('confidence_rating')}')")
+    logger.info(
+        "[AI Draft Answer] trace_id=%s duration_ms=%.1f jd_source=%s jd_chars=%s quality=%s",
+        result.get("trace_id"),
+        duration_ms,
+        jd_source,
+        len(jd_text),
+        payload.quality_mode,
+    )
     return result
+
+
+@app.post("/api/logs/{trace_id}/feedback")
+def api_draft_feedback(
+    trace_id: str,
+    payload: DraftFeedbackPayload,
+    session: Session = Depends(get_session),
+):
+    """Records user feedback (regenerate, edited, accepted) on a drafted ATS answer."""
+    ok = record_draft_feedback(
+        session=session,
+        trace_id=trace_id.strip(),
+        action=payload.action,
+        edited_text=payload.edited_text,
+    )
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found")
+    return {"status": "recorded", "trace_id": trace_id.strip(), "action": payload.action}
 
 
 @app.post("/api/ai/learning-roadmap")
