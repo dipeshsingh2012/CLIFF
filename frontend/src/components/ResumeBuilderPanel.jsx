@@ -5,12 +5,27 @@ import {
   getTailoredResume,
   updateTailoredResume,
   refineResumeBullet,
+  askResumeCopilot,
   getResumeExportUrl,
 } from "../api";
 import ResumeExperienceEditor from "./ResumeExperienceEditor";
 import ResumeAtsSidebar from "./ResumeAtsSidebar";
 import ResumeLintBanner from "./ResumeLintBanner";
+import MasterAiCoachPanel from "./MasterAiCoachPanel";
 import { applyLintIssueFix, flattenSkillCategories, mergeLiveLintWarnings } from "../types/resume";
+
+const STUDIO_COPILOT_TARGETS = [
+  { id: "general", label: "Full Resume" },
+  { id: "experience", label: "Experience" },
+  { id: "summary", label: "Summary" },
+  { id: "skills", label: "Skills & Gaps" },
+];
+
+const STUDIO_QUICK_PROMPTS = [
+  "Remove [X%] metric placeholders I don't have across all roles without inventing numbers",
+  "Keep my current designation in the summary instead of copying the JD title",
+  "How should I bridge the missing ATS keywords honestly?",
+];
 
 export default function ResumeBuilderPanel({ job }) {
   const [resume, setResume] = useState(null);
@@ -21,6 +36,7 @@ export default function ResumeBuilderPanel({ job }) {
   const [refiningKey, setRefiningKey] = useState(null);
   const [statusMessage, setStatusMessage] = useState("");
   const [copiedKey, setCopiedKey] = useState(null);
+  const [copilotPrompt, setCopilotPrompt] = useState(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -222,6 +238,54 @@ export default function ResumeBuilderPanel({ job }) {
         }}
       />
 
+      {resume.id && (
+        <MasterAiCoachPanel
+          title={`Resume Co-Pilot — ${job.company}`}
+          subtitle="Ask positioning questions, keep your real current title, or refine your summary & truthful skill coverage for this JD."
+          storageKey={`cliff.resumeCopilot.v1.${resume.id}`}
+          targets={STUDIO_COPILOT_TARGETS}
+          defaultTarget="general"
+          defaultOpen={false}
+          quickPrompts={STUDIO_QUICK_PROMPTS}
+          acceptLabel="Apply to Draft"
+          startPlaceholder="Ask to update experience bullets, remove [X%] placeholders, keep your title, or refine your full draft..."
+          replyPlaceholder="Follow up or request another revision..."
+          externalPrompt={copilotPrompt}
+          onConsumeExternalPrompt={() => setCopilotPrompt(null)}
+          onCoachTurn={({ messages, target_section }) =>
+            askResumeCopilot(resume.id, {
+              messages,
+              focus_section: target_section,
+              current_summary: resume.tailored_summary || "",
+              current_experience: resume.tailored_experience || [],
+              current_skills: resume.highlighted_skills || [],
+            })
+          }
+          onAcceptDraft={({ draft_summary, suggested_experience, suggested_skills }) => {
+            const next = { ...resume };
+            if (draft_summary) next.tailored_summary = draft_summary;
+            if (Array.isArray(suggested_experience) && suggested_experience.length > 0) {
+              next.tailored_experience = suggested_experience;
+            }
+            if (Array.isArray(suggested_skills) && suggested_skills.length > 0) {
+              const existing = new Set((next.highlighted_skills || []).map((s) => s.toLowerCase()));
+              const added = suggested_skills.filter((s) => s && !existing.has(s.toLowerCase()));
+              if (added.length > 0) {
+                next.highlighted_skills = [...(next.highlighted_skills || []), ...added];
+                const cats = Array.isArray(next.skill_categories) ? [...next.skill_categories] : [];
+                if (cats.length > 0) {
+                  cats[0] = { ...cats[0], skills: [...(cats[0].skills || []), ...added] };
+                  next.skill_categories = cats;
+                }
+              }
+            }
+            setResume(next);
+            setIsDirty(true);
+            setStatusMessage("Applied Co-Pilot update to draft — click Save & Re-Score to persist.");
+          }}
+        />
+      )}
+
       {/* Main 12-col Editor Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         <div className="lg:col-span-8 space-y-5">
@@ -232,14 +296,29 @@ export default function ResumeBuilderPanel({ job }) {
                 <Sparkles className="w-3.5 h-3.5" />
                 Tailored Executive Summary
               </label>
-              <button
-                type="button"
-                onClick={() => handleCopy(resume.tailored_summary, "summary")}
-                className="text-xs flex items-center space-x-1 text-stone-600 hover:text-stone-900 bg-stone-100 hover:bg-stone-200 border border-stone-200 px-2.5 py-1 rounded-md"
-              >
-                {copiedKey === "summary" ? <Check className="w-3.5 h-3.5 text-[#2C6E49]" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedKey === "summary" ? "Copied" : "Copy"}</span>
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCopilotPrompt({
+                      target: "summary",
+                      text: "Rewrite this executive summary keeping my actual current designation instead of copying the JD's title, while staying aligned to this role's scope.",
+                    })
+                  }
+                  className="text-xs flex items-center space-x-1 text-[#C25E38] hover:text-[#B34B22] bg-[#FDF4EF] hover:bg-[#F7E5DA] border border-[#F2D7C9] px-2.5 py-1 rounded-md font-medium"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Keep My Title</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleCopy(resume.tailored_summary, "summary")}
+                  className="text-xs flex items-center space-x-1 text-stone-600 hover:text-stone-900 bg-stone-100 hover:bg-stone-200 border border-stone-200 px-2.5 py-1 rounded-md"
+                >
+                  {copiedKey === "summary" ? <Check className="w-3.5 h-3.5 text-[#2C6E49]" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedKey === "summary" ? "Copied" : "Copy"}</span>
+                </button>
+              </div>
             </div>
             <textarea
               id="tailored-summary-input"

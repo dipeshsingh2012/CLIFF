@@ -278,6 +278,27 @@ export async function refineResumeBullet(resumeId, payload) {
   }
 }
 
+export async function askResumeCopilot(resumeId, payload) {
+  const start = performance.now();
+  logApi("REQUEST", `POST /resumes/${resumeId}/copilot`, payload);
+  try {
+    const res = await fetch(`${API_BASE}/resumes/${resumeId}/copilot`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}: Co-Pilot request failed`);
+    const data = await res.json();
+    const elapsed = (performance.now() - start).toFixed(1);
+    logApi("RESPONSE", `POST /resumes/${resumeId}/copilot -> summary=${Boolean(data.suggested_summary)} (${elapsed}ms)`);
+    return data;
+  } catch (err) {
+    const elapsed = (performance.now() - start).toFixed(1);
+    console.error(`[CLIFF API] POST /resumes/${resumeId}/copilot error (${elapsed}ms):`, err);
+    throw err;
+  }
+}
+
 export function getResumeExportUrl(resumeId, format = "docx") {
   return `${getApiBase()}/resumes/${resumeId}/export?format=${encodeURIComponent(format)}`;
 }

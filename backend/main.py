@@ -68,6 +68,7 @@ from ai_engine import (
     refine_master_bullet,
     synthesize_notes_to_master_resume,
     coach_master_resume_turn,
+    copilot_tailored_resume_turn,
     review_master_resume_ai,
 )
 from master_resume import (
@@ -485,6 +486,15 @@ class MasterCoachChatPayload(BaseModel):
     messages: List[MasterCoachMessagePayload] = PydanticField(min_length=1, max_length=30)
     target_section: Literal["experience", "project", "summary"] = "experience"
     current_draft: Optional[Dict[str, Any]] = None
+
+
+class ResumeCopilotPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    messages: List[MasterCoachMessagePayload] = PydanticField(min_length=1, max_length=20)
+    focus_section: Literal["general", "summary", "experience", "skills"] = "general"
+    current_summary: Optional[str] = PydanticField(default=None, max_length=4000)
+    current_experience: Optional[List[TailoredExperienceItem]] = None
+    current_skills: Optional[List[str]] = None
 
 
 class MasterReviewPayload(BaseModel):
@@ -1315,13 +1325,16 @@ async def proxy_url(url: str, mode: Optional[str] = "live"):
 
 
 def _canonicalize_job_url(raw_url: str) -> str:
-    """Normalizes incoming job URLs so ATS sub-routes (e.g. Ashby /application) deduplicate."""
+    """Normalizes incoming job URLs so ATS sub-routes (e.g. Ashby /application, Rippling /apply) deduplicate."""
     cleaned = (raw_url or "").strip()
     try:
         parts = urlsplit(cleaned)
         host = (parts.hostname or "").lower()
         if host.endswith("ashbyhq.com"):
             path = re.sub(r"/application/?$", "", parts.path, flags=re.IGNORECASE).rstrip("/")
+            return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+        if host == "ats.rippling.com":
+            path = re.sub(r"/(?:application|apply)/?$", "", parts.path, flags=re.IGNORECASE).rstrip("/")
             return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
     except Exception as exc:
         logger.warning("[Jobs Ingest] URL canonicalization fallback for url=%s error=%s", cleaned, exc)
@@ -1746,6 +1759,50 @@ def refine_resume_bullet_endpoint(
     except ValueError as exc:
         logger.warning("[ResumeBuilder] state=invalid_bullet_index resume_id=%s error=%s", resume_id, exc)
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/resumes/{resume_id}/copilot")
+def api_tailored_resume_copilot(
+    resume_id: int,
+    payload: ResumeCopilotPayload,
+    session: Session = Depends(get_session),
+):
+    """Multi-turn job-aware Resume Studio Co-Pilot grounded in the target JD and candidate profile."""
+    record = session.get(TailoredResume, resume_id)
+    if not record:
+        logger.warning("[ResumeCopilot] state=not_found resume_id=%s", resume_id)
+        raise HTTPException(status_code=404, detail=f"Tailored resume {resume_id} not found")
+    job = session.get(Job, record.job_id) if record.job_id else None
+    profile = _get_or_init_profile(session)
+    exp_list = (
+        [e.model_dump() for e in payload.current_experience]
+        if payload.current_experience is not None
+        else list(record.tailored_experience or [])
+    )
+    result = copilot_tailored_resume_turn(
+        messages=[m.model_dump() for m in payload.messages],
+        focus_section=payload.focus_section,
+        job_title=job.title if job else record.job_title,
+        company=job.company if job else record.company,
+        job_description=job.raw_description if job else "",
+        current_summary=payload.current_summary if payload.current_summary is not None else (record.tailored_summary or ""),
+        current_experience=exp_list,
+        highlighted_skills=payload.current_skills if payload.current_skills is not None else list(record.highlighted_skills or []),
+        missing_keywords=list(record.missing_keywords or []),
+        profile_skills=list(profile.skills or []),
+        experience_blocks=list(profile.experience_blocks or []),
+    )
+    logger.info(
+        "[ResumeCopilot] state=completed resume_id=%s job_id=%s focus=%s turns=%s has_summary=%s exp_blocks=%s skills=%s",
+        resume_id,
+        record.job_id,
+        payload.focus_section,
+        len(payload.messages),
+        bool(result.get("suggested_summary")),
+        len(result.get("suggested_experience") or []),
+        len(result.get("suggested_skills") or []),
+    )
+    return result
 
 
 @app.get("/api/resumes/{resume_id}/export")

@@ -529,6 +529,32 @@ def _build_grounded_fallback_experience(
     ]
 
 
+def _extract_current_designation(experience_blocks: Optional[List[Dict[str, Any]]]) -> str:
+    """Resolves the candidate's actual current role title from ground-truth experience blocks."""
+    if not experience_blocks:
+        return ""
+    valid_blocks = [
+        b
+        for b in experience_blocks
+        if isinstance(b, dict)
+        and str(b.get("role") or "").strip()
+        and not str(b.get("role") or "").strip().lower().startswith("relevant experience")
+    ]
+    if not valid_blocks:
+        return ""
+    chosen = next(
+        (
+            b
+            for b in valid_blocks
+            if b.get("is_current") is True
+            or "present" in str(b.get("end_date") or b.get("period") or "").lower()
+        ),
+        valid_blocks[0],
+    )
+    raw_role = str(chosen.get("role") or "").strip()
+    return raw_role.split(" @ ")[0].split(" at ")[0].strip()
+
+
 def tailor_resume(
     master_resume: str,
     job_title: str,
@@ -541,6 +567,12 @@ def tailor_resume(
 ) -> Dict[str, Any]:
     """Tailors candidate achievements with Pydantic-enforced structured outputs and normalization."""
     blocks_json = json.dumps(experience_blocks[:8], ensure_ascii=False) if experience_blocks else "[]"
+    current_designation = _extract_current_designation(experience_blocks)
+    designation_guidance = (
+        f"Candidate's actual current designation is \"{current_designation}\"."
+        if current_designation
+        else "Anchor on the candidate's actual most recent designation from their experience blocks."
+    )
     prompt = f"""
 You are an elite Career Strategist and Executive Resume Writer.
 Tailor the candidate's resume specifically for "{job_title}" at "{company}".
@@ -560,6 +592,7 @@ STRICT FACTUAL GROUNDING & QUALITY RULES (NON-NEGOTIABLE):
 6. DATES: Format every `start_date` and `end_date` strictly as `MMM YYYY` (e.g., `Jul 2026`) or `Present`.
 7. CATEGORIZED SKILLS: Return 4–5 clean `SkillCategory` groups (e.g., `Leadership & Delivery`, `Cloud & Infrastructure`, `AI & Data`, `Languages & Frameworks`), max 35–40 canonical skills total, ZERO duplicates or synonyms across categories.
 8. Preserve each role's verbatim original bullets in `original_bullets` for side-by-side diffing. Do NOT claim missing skills the candidate does not possess.
+9. EXECUTIVE SUMMARY DESIGNATION GROUNDING: {designation_guidance} Anchor `tailored_summary` on the candidate's ACTUAL current designation/identity. NEVER adopt, copy, or claim the target JD's exact job title ("{job_title}") as the candidate's current title unless they already hold that exact title. Align to "{company}" through truthful domain scope, matched skills, and proven outcomes instead.
 
 Job Description Context:
 \"\"\"{job_description[:12000]}\"\"\"
@@ -589,10 +622,11 @@ Full Master Resume:
 
     canonical_matched = canonicalize_and_dedupe_skills(matched_skills) or ["Python", "SQL", "System Design"]
     skills_str = ", ".join(canonical_matched[:6])
+    identity = current_designation or "Experienced professional"
     fallback_raw = {
         "tailored_summary": (
-            f"Results-driven professional experienced in {skills_str}. "
-            f"Focused on delivering measurable outcomes aligned with {company}'s {job_title} priorities."
+            f"{identity} with hands-on expertise in {skills_str}. "
+            f"Proven track record delivering measurable technical and business outcomes relevant to {company}'s engineering priorities."
         ),
         "experience": _build_grounded_fallback_experience(
             experience_blocks, canonical_matched, job_title
@@ -991,6 +1025,224 @@ Return strict JSON:
                 "is_ready_to_merge": bool(result.get("is_ready_to_merge", len(questions) == 0)),
             }
     return _heuristic_coach_turn(messages, target_section, current_draft)
+
+
+def _strip_metric_placeholders_from_experience(
+    current_experience: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Removes bracketed [X%]/[$X] metric placeholders from experience bullets without fabricating numbers."""
+    cleaned: List[Dict[str, Any]] = []
+    for exp in current_experience or []:
+        if not isinstance(exp, dict):
+            continue
+        bullets = []
+        for raw_b in exp.get("bullets") or []:
+            text = re.sub(r"\s*(?:by|of|to|for|with|across|over|under)?\s*\[[^\]]*X[^\]]*\]\s*", " ", str(raw_b))
+            text = re.sub(r"\s{2,}", " ", text).strip().rstrip(",")
+            if text and not text.endswith("."):
+                text += "."
+            if text:
+                bullets.append(text)
+        cleaned.append({**exp, "bullets": bullets})
+    return cleaned
+
+
+def _merge_suggested_experience(
+    raw_suggested: Any,
+    current_experience: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Normalizes Co-Pilot suggested_experience while preserving original_bullets and metadata."""
+    if not isinstance(raw_suggested, list) or not raw_suggested:
+        return []
+    merged: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw_suggested):
+        if not isinstance(item, dict):
+            continue
+        base = current_experience[idx] if idx < len(current_experience) and isinstance(current_experience[idx], dict) else {}
+        bullets = [str(b).strip().lstrip("•-* ") for b in (item.get("bullets") or []) if str(b).strip()]
+        if not bullets:
+            continue
+        merged.append({
+            **base,
+            "role": str(item.get("role") or base.get("role") or "").strip() or "Experience",
+            "company": str(item.get("company") or base.get("company") or "").strip(),
+            "location": str(item.get("location") or base.get("location") or "").strip(),
+            "start_date": str(item.get("start_date") or base.get("start_date") or "").strip(),
+            "end_date": str(item.get("end_date") or base.get("end_date") or "").strip(),
+            "is_current": bool(item.get("is_current", base.get("is_current", False))),
+            "period": str(item.get("period") or base.get("period") or "").strip(),
+            "bullets": bullets,
+            "original_bullets": list(base.get("original_bullets") or item.get("original_bullets") or []),
+            "skills_used": list(item.get("skills_used") or base.get("skills_used") or []),
+        })
+    return merged
+
+
+def _heuristic_tailored_copilot_turn(
+    messages: List[Dict[str, str]],
+    focus_section: str,
+    current_designation: str,
+    job_title: str,
+    company: str,
+    current_summary: str,
+    current_experience: List[Dict[str, Any]],
+    matched_skills: List[str],
+    missing_keywords: List[str],
+) -> Dict[str, Any]:
+    """Offline fallback for Job Studio Resume Co-Pilot when Vertex AI is unavailable."""
+    last_user = next(
+        (str(m.get("content") or "").strip() for m in reversed(messages) if m.get("role") == "user"),
+        "",
+    ).lower()
+    identity = current_designation or "Experienced Engineer"
+    top_skills = ", ".join(canonicalize_and_dedupe_skills(matched_skills)[:5]) or "core domain technologies"
+    wants_summary = focus_section == "summary" or any(
+        k in last_user for k in ("summary", "title", "designation", "headline", "tighten")
+    )
+    wants_exp = focus_section in ("experience", "general") or any(
+        k in last_user for k in ("metric", "placeholder", "hands-on", "hands on", "bullet", "experience", "project", "entire resume")
+    )
+    suggested_summary = ""
+    if wants_summary:
+        suggested_summary = (
+            f"{identity} with hands-on expertise in {top_skills}. "
+            f"Delivering measurable production impact aligned with {company}'s engineering and delivery goals."
+        )
+    suggested_experience: List[Dict[str, Any]] = []
+    if wants_exp and current_experience and any(k in last_user for k in ("metric", "placeholder", "remember", "don't have", "dont have")):
+        suggested_experience = _strip_metric_placeholders_from_experience(current_experience)
+    gap_hint = f" Missing keywords to address honestly: {', '.join(missing_keywords[:4])}." if missing_keywords else ""
+    if suggested_experience:
+        assistant_msg = (
+            f"Removed the unverified metric placeholders across your {len(suggested_experience)} tailored experience blocks "
+            f"without fabricating numbers. Review the updated roles below and click Apply to Draft."
+        )
+    elif suggested_summary:
+        assistant_msg = (
+            f"Anchored your positioning on your actual current designation ({identity}) rather than copying "
+            f"'{job_title}'.{gap_hint} Review the suggested update below and click Apply to Draft."
+        )
+    else:
+        assistant_msg = f"Focus on framing your {identity} outcomes around {top_skills} for {company}.{gap_hint}"
+    return {
+        "assistant_message": assistant_msg,
+        "suggested_summary": suggested_summary or None,
+        "draft_summary": suggested_summary,
+        "suggested_experience": suggested_experience or None,
+        "suggested_skills": [],
+        "follow_up_questions": [
+            "Want me to remove [X%] metric placeholders across all roles?",
+            "Want me to emphasize hands-on architecture & coding on specific roles?",
+        ],
+    }
+
+
+def copilot_tailored_resume_turn(
+    messages: List[Dict[str, str]],
+    focus_section: str,
+    job_title: str,
+    company: str,
+    job_description: str,
+    current_summary: str,
+    current_experience: List[Dict[str, Any]],
+    highlighted_skills: List[str],
+    missing_keywords: List[str],
+    profile_skills: List[str],
+    experience_blocks: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Multi-turn job-aware Resume Studio Co-Pilot grounded in the candidate's real profile and live tailored draft."""
+    current_designation = _extract_current_designation(experience_blocks or current_experience)
+    transcript = "\n".join(
+        f"{'USER' if m.get('role') == 'user' else 'CO-PILOT'}: {str(m.get('content') or '').strip()}"
+        for m in messages[-12:]
+    )
+    prompt = f"""
+You are CLIFF's Full-Resume Job Studio Co-Pilot helping a candidate refine their ENTIRE tailored resume (summary, experience bullets, and skills) for "{job_title}" at "{company}".
+Focus section: {focus_section} (NOTE: if the user asks to update experience, roles, projects, metrics, or the whole resume, ALWAYS update `suggested_experience` even if focus_section is "general" or "summary"!)
+Candidate's ACTUAL current designation (ground truth): "{current_designation or 'See experience blocks'}"
+
+STRICT GROUNDING RULES:
+1. NEVER advise fabricating employers, dates, skills, or fake numbers/metrics.
+2. DESIGNATION RULE: In any `suggested_summary`, ALWAYS anchor on the candidate's ACTUAL current designation ("{current_designation}") — NEVER claim or copy "{job_title}" as the candidate's current title unless they already hold it.
+3. METRIC PLACEHOLDER REMOVAL: If the user says they do not have or do not remember specific metrics (or asks to remove `[X%]` / `[$X]` placeholders), rewrite those bullets cleanly in `suggested_experience` focusing on concrete technical scope, architecture, ownership, and qualitative impact — with ZERO `[X%]` placeholders and ZERO invented numbers.
+4. FULL-RESUME UPDATES: Inspect the CURRENT TAILORED EXPERIENCE DRAFT below. Whenever the user gives feedback about their roles/projects (e.g., which roles were hands-on vs management, removing placeholders, or adjusting bullets), return the COMPLETE updated `suggested_experience` array preserving each role's `role`, `company`, `start_date`, `end_date`, `is_current`, and `period`, with the revised `bullets`.
+5. Only include `suggested_skills` that exist in the candidate's ground-truth profile skills or experience blocks and genuinely help ATS coverage for this JD.
+6. Return `suggested_summary` as `null` if no summary change is needed; return `suggested_experience` as `null` if no experience bullet change is needed.
+
+Target Job Description (excerpt):
+\"\"\"{job_description[:5000]}\"\"\"
+
+=== CURRENT TAILORED RESUME DRAFT (what the user is looking at right now) ===
+Current Tailored Summary:
+\"\"\"{current_summary[:2000]}\"\"\"
+
+Current Tailored Experience Draft (edit these roles/bullets when returning `suggested_experience`):
+{json.dumps(current_experience[:8], ensure_ascii=False)[:8000]}
+
+Current Tailored Skills: {json.dumps(highlighted_skills[:30])}
+Missing ATS Keywords: {json.dumps(missing_keywords[:20])}
+
+=== CANDIDATE GROUND-TRUTH MASTER PROFILE ===
+Profile Skills: {json.dumps(profile_skills[:50])}
+Master Experience Blocks: {json.dumps((experience_blocks or [])[:6], ensure_ascii=False)[:4000]}
+
+Conversation:
+{transcript}
+
+Return STRICT JSON:
+{{
+  "assistant_message": "Candid, actionable 2-4 sentence coaching reply directly explaining what you updated across the resume (summary and/or experience roles).",
+  "suggested_summary": "Optional revised executive summary grounded in the candidate's real designation, or null.",
+  "suggested_experience": [
+    {{
+      "role": "Exact role title",
+      "company": "Exact company",
+      "start_date": "MMM YYYY",
+      "end_date": "MMM YYYY or Present",
+      "is_current": true,
+      "period": "MMM YYYY - Present",
+      "bullets": ["Revised grounded bullet 1", "Revised grounded bullet 2"],
+      "skills_used": ["Skill1"]
+    }}
+  ],
+  "suggested_skills": ["Optional truthful skills from candidate profile to add to this tailored resume"],
+  "follow_up_questions": ["1-2 concise follow-up questions or next-step prompts"]
+}}
+"""
+    result = _call_llm_json(prompt, operation="copilot_tailored_resume_turn")
+    if result and isinstance(result, dict):
+        msg = str(result.get("assistant_message") or "").strip()
+        suggested_summary = str(result.get("suggested_summary") or "").strip()
+        suggested_experience = _merge_suggested_experience(result.get("suggested_experience"), current_experience)
+        allowed_lower = {s.lower(): s for s in (profile_skills or []) if isinstance(s, str) and s.strip()}
+        raw_skills = [str(s).strip() for s in (result.get("suggested_skills") or []) if str(s).strip()]
+        grounded_skills = [
+            allowed_lower.get(s.lower(), s)
+            for s in raw_skills
+            if not allowed_lower or s.lower() in allowed_lower
+        ][:10]
+        questions = [str(q).strip() for q in (result.get("follow_up_questions") or []) if str(q).strip()][:3]
+        if msg:
+            return {
+                "assistant_message": msg,
+                "suggested_summary": suggested_summary or None,
+                "draft_summary": suggested_summary,
+                "suggested_experience": suggested_experience or None,
+                "suggested_skills": grounded_skills,
+                "follow_up_questions": questions,
+            }
+    logger.info("[ResumeCopilot] state=heuristic_fallback company=%s focus=%s", company, focus_section)
+    return _heuristic_tailored_copilot_turn(
+        messages=messages,
+        focus_section=focus_section,
+        current_designation=current_designation,
+        job_title=job_title,
+        company=company,
+        current_summary=current_summary,
+        current_experience=current_experience,
+        matched_skills=highlighted_skills or profile_skills,
+        missing_keywords=missing_keywords,
+    )
 
 
 def _normalize_review_auto_fix(raw_fix: Any) -> Optional[Dict[str, Any]]:

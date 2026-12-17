@@ -1,5 +1,6 @@
 import os
 import unittest
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 TEST_DB_PATH = "./test_cliff.db"
@@ -223,6 +224,153 @@ class APITestCase(unittest.TestCase):
         self.assertEqual(res2.status_code, 200)
         self.assertEqual(res2.json()["job"]["id"], job_id)
         self.assertEqual(res2.json()["job"]["url"], base_url)
+
+        # Cleanup
+        self.assertEqual(self.client.delete(f"/api/jobs/{job_id}").status_code, 200)
+
+    def test_rippling_job_ingestion_and_url_dedup(self):
+        base_url = "https://ats.rippling.com/forbes-advisor/jobs/6fc866b2-6fe1-4add-b45a-baef0ea1dba2"
+        src_url = f"{base_url}?src=LinkedIn"
+        apply_url = f"{base_url}/apply?src=LinkedIn"
+        payload = {
+            "title": "Senior Software Engineer",
+            "company": "Forbes Advisor",
+            "location": "Remote, US",
+            "url": src_url,
+            "raw_description": "Build scalable web platforms and APIs in Python and React for Forbes Advisor.",
+            "source": "Rippling",
+        }
+        res1 = self.client.post("/api/jobs", json=payload)
+        self.assertEqual(res1.status_code, 200)
+        job_id = res1.json()["job"]["id"]
+        self.assertEqual(res1.json()["job"]["source"], "Rippling")
+        self.assertEqual(res1.json()["job"]["url"], base_url)
+
+        # Ingesting from /apply route with tracking query params must upsert the same Job row
+        res2 = self.client.post("/api/jobs", json={**payload, "url": apply_url})
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res2.json()["job"]["id"], job_id)
+        self.assertEqual(res2.json()["job"]["url"], base_url)
+
+        # Cleanup
+        self.assertEqual(self.client.delete(f"/api/jobs/{job_id}").status_code, 200)
+
+    def test_rippling_scraper_company_extraction(self):
+        from backend.scraper import _extract_company_from_url_or_title
+
+        url = "https://ats.rippling.com/forbes-advisor/jobs/6fc866b2-6fe1-4add-b45a-baef0ea1dba2?src=LinkedIn"
+        company = _extract_company_from_url_or_title(
+            url=url,
+            title="Senior Software Engineer",
+            og_site_name="Rippling",
+        )
+        self.assertEqual(company, "Forbes Advisor")
+
+    def test_tailor_resume_keeps_current_designation_in_summary(self):
+        from backend.ai_engine import tailor_resume
+
+        with patch("backend.ai_engine._call_llm_json", return_value=None):
+            result = tailor_resume(
+                master_resume="Senior Backend Engineer building distributed Python APIs.",
+                job_title="Principal Solutions Architect",
+                company="Forbes Advisor",
+                job_description="We need a Principal Solutions Architect with Python and FastAPI expertise.",
+                matched_skills=["Python", "FastAPI"],
+                missing_skills=["Terraform"],
+                experience_blocks=[
+                    {
+                        "role": "Senior Backend Engineer",
+                        "company": "Acme Corp",
+                        "start_date": "Jan 2023",
+                        "end_date": "Present",
+                        "is_current": True,
+                        "bullets": ["Build distributed Python and FastAPI microservices handling 10k RPS."],
+                    }
+                ],
+            )
+        summary = result.get("tailored_summary", "")
+        self.assertIn("Senior Backend Engineer", summary)
+        self.assertNotIn("Principal Solutions Architect", summary)
+
+    def test_resume_copilot_endpoint_happy_path_and_validation(self):
+        # 1. Create a job and tailored resume
+        job_res = self.client.post(
+            "/api/jobs",
+            json={
+                "title": "Staff Platform Engineer",
+                "company": "Forbes Advisor",
+                "location": "Remote",
+                "url": "https://ats.rippling.com/forbes-advisor/jobs/copilot-test-job",
+                "raw_description": "Build scalable Python, FastAPI, and Kubernetes platform services.",
+                "source": "Rippling",
+            },
+        )
+        self.assertEqual(job_res.status_code, 200)
+        job_id = job_res.json()["job"]["id"]
+
+        with patch("backend.ai_engine._call_llm_json", return_value=None):
+            tailor_res = self.client.post("/api/ai/tailor-resume", json={"job_id": job_id})
+            self.assertEqual(tailor_res.status_code, 200)
+            resume_id = tailor_res.json()["id"]
+
+            # 2. Happy path: ask Co-Pilot to keep current designation in summary
+            cp_res = self.client.post(
+                f"/api/resumes/{resume_id}/copilot",
+                json={
+                    "messages": [{"role": "user", "content": "Keep my current title in the summary"}],
+                    "focus_section": "summary",
+                },
+            )
+            self.assertEqual(cp_res.status_code, 200)
+            cp_data = cp_res.json()
+            self.assertTrue(cp_data.get("assistant_message"))
+            self.assertTrue(cp_data.get("suggested_summary"))
+            self.assertNotIn("Staff Platform Engineer", cp_data["suggested_summary"])
+
+            # 2b. Full-resume awareness: ask Co-Pilot to remove [X%] placeholders from current_experience
+            cp_exp_res = self.client.post(
+                f"/api/resumes/{resume_id}/copilot",
+                json={
+                    "messages": [{"role": "user", "content": "Remove the metric placeholders I dont have across all roles"}],
+                    "focus_section": "general",
+                    "current_experience": [
+                        {
+                            "role": "Engineering Manager",
+                            "company": "Acme Tech",
+                            "start_date": "Jan 2022",
+                            "end_date": "Present",
+                            "is_current": True,
+                            "period": "Jan 2022 - Present",
+                            "bullets": ["Lead hands-on platform architecture improving throughput by [X%]."],
+                            "original_bullets": ["Led platform architecture."],
+                            "skills_used": ["Python", "React"],
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(cp_exp_res.status_code, 200)
+            cp_exp_data = cp_exp_res.json()
+            self.assertTrue(cp_exp_data.get("suggested_experience"))
+            updated_bullet = cp_exp_data["suggested_experience"][0]["bullets"][0]
+            self.assertNotIn("[X%]", updated_bullet)
+            self.assertEqual(cp_exp_data["suggested_experience"][0]["original_bullets"], ["Led platform architecture."])
+
+        # 3. Negative validation: 404 for unknown resume_id
+        not_found = self.client.post(
+            "/api/resumes/999999/copilot",
+            json={"messages": [{"role": "user", "content": "Hello copilot"}]},
+        )
+        self.assertEqual(not_found.status_code, 404)
+
+        # 4. Negative validation: 422 for extra forbidden field
+        bad_req = self.client.post(
+            f"/api/resumes/{resume_id}/copilot",
+            json={
+                "messages": [{"role": "user", "content": "Hello copilot"}],
+                "unexpected_field": True,
+            },
+        )
+        self.assertEqual(bad_req.status_code, 422)
 
         # Cleanup
         self.assertEqual(self.client.delete(f"/api/jobs/{job_id}").status_code, 200)
