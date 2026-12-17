@@ -1,5 +1,5 @@
 // CLIFF Centralized ATS DOM Selector Map
-// Single source of truth for Ashby, Greenhouse, Lever, Workday, and LinkedIn selectors.
+// Single source of truth for Ashby, Greenhouse, Lever, Workday, Rippling, and LinkedIn selectors.
 (function () {
   if (window.__CLIFF_ATS_SELECTORS__) return;
 
@@ -75,6 +75,39 @@
         '[data-automation-id="status"]',
         ".css-1n97z65",
         ".status-badge",
+      ],
+    },
+    rippling: {
+      key: "rippling",
+      label: "Rippling",
+      hostPatterns: ["ats.rippling.com"],
+      companyFromPathSegment: true,
+      titleSelectors: [
+        '[data-testid*="job-title"]',
+        '[class*="JobTitle"]',
+        '[class*="job-title"]',
+        "main h1",
+        "h1",
+      ],
+      logoSelectors: [
+        'img[alt*="logo" i]',
+        "header img[alt]",
+        "nav img[alt]",
+      ],
+      descriptionSelectors: [
+        '[data-testid*="job-description"]',
+        '[data-testid*="description"]',
+        '[class*="JobDescription"]',
+        '[class*="job-description"]',
+        "main article",
+        "main",
+      ],
+      fieldContainerSelectors: [
+        '[data-testid*="field"]',
+        '[class*="FormField"]',
+        "fieldset",
+        ".field",
+        ".form-group",
       ],
     },
     linkedin: {
@@ -183,7 +216,7 @@
     // 3. Company extraction via og:site_name or URL slug
     if (!company) {
       const ogSite = document.querySelector('meta[property="og:site_name"]')?.content?.trim();
-      if (ogSite && !/ashby|greenhouse|lever|workday|linkedin/i.test(ogSite)) {
+      if (ogSite && !/ashby|greenhouse|lever|workday|linkedin|rippling/i.test(ogSite)) {
         company = ogSite;
       }
     }
@@ -191,7 +224,11 @@
       const segs = window.location.pathname.split("/").filter(Boolean);
       if (segs.length > 0) {
         try {
-          company = decodeURIComponent(segs[0]).replace(/[-_]+/g, " ").trim();
+          const decoded = decodeURIComponent(segs[0]).replace(/[-_]+/g, " ").trim();
+          company =
+            decoded && decoded === decoded.toLowerCase()
+              ? decoded.replace(/\b\w/g, (ch) => ch.toUpperCase())
+              : decoded;
         } catch (err) {
           console.warn("[CLIFF Selectors] Failed to decode company path segment:", err?.message || err);
           company = segs[0];

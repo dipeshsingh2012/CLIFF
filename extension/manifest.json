@@ -32,7 +32,8 @@
     "*://*.lever.co/*",
     "*://*.myworkdayjobs.com/*",
     "*://*.myworkday.com/*",
-    "*://*.ashbyhq.com/*"
+    "*://*.ashbyhq.com/*",
+    "*://ats.rippling.com/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -45,7 +46,8 @@
         "*://*.greenhouse.io/*",
         "*://*.lever.co/*",
         "*://*.myworkdayjobs.com/*",
-        "*://*.myworkday.com/*"
+        "*://*.myworkday.com/*",
+        "*://ats.rippling.com/*"
       ],
       "js": ["ats-selectors.js", "cliff-dock.js", "content-scraper.js"],
       "run_at": "document_idle"
@@ -57,6 +59,7 @@
         "*://*.myworkdayjobs.com/*",
         "*://*.myworkday.com/*",
         "*://*.ashbyhq.com/*",
+        "*://ats.rippling.com/*",
         "*://*/*apply*",
         "*://*/*application*"
       ],

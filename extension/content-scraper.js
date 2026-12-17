@@ -37,6 +37,10 @@
         const cleanPath = urlObj.pathname.replace(/\/application\/?$/i, "").replace(/\/+$/, "");
         return `${urlObj.origin}${cleanPath}`;
       }
+      if (host === "ats.rippling.com") {
+        const cleanPath = urlObj.pathname.replace(/\/(?:application|apply)\/?$/i, "").replace(/\/+$/, "");
+        return `${urlObj.origin}${cleanPath}`;
+      }
       return `${urlObj.origin}${urlObj.pathname.replace(/\/+$/, "")}`;
     } catch (err) {
       console.warn("[CLIFF Scraper] URL canonicalization failed:", err?.message || err);
@@ -127,9 +131,12 @@
           if (data.hiringOrganization?.logo) companyLogo = data.hiringOrganization.logo;
           if (data.employmentType) employmentType = data.employmentType.replace(/_/g, " ").toLowerCase();
           if (data.datePosted) postedDate = data.datePosted;
-          if (data.jobLocation?.address?.addressLocality) {
-            location = data.jobLocation.address.addressLocality;
-            if (data.jobLocation.address.addressCountry) location += `, ${data.jobLocation.address.addressCountry}`;
+          const primaryLoc = Array.isArray(data.jobLocation) ? data.jobLocation[0] : data.jobLocation;
+          const locAddr = primaryLoc?.address;
+          if (locAddr?.addressLocality || locAddr?.addressRegion || locAddr?.addressCountry) {
+            location = [locAddr.addressLocality, locAddr.addressRegion, locAddr.addressCountry]
+              .filter(Boolean)
+              .join(", ");
           }
           if (data.baseSalary?.value) {
             const v = data.baseSalary.value;

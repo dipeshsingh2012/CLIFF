@@ -214,7 +214,7 @@
   function canonicalizeCurrentUrl() {
     try {
       const u = new URL(window.location.href);
-      const cleanPath = u.pathname.replace(/\/application\/?$/i, "").replace(/\/+$/, "");
+      const cleanPath = u.pathname.replace(/\/(?:application|apply)\/?$/i, "").replace(/\/+$/, "");
       return `${u.origin}${cleanPath}`;
     } catch (err) {
       console.warn("[CLIFF Autofill] URL canonicalization failed:", err?.message || err);
@@ -274,9 +274,9 @@
     if (textarea.maxLength && textarea.maxLength > 0 && textarea.maxLength < 100000) {
       return textarea.maxLength;
     }
-    const container =
-      textarea.closest(".ashby-application-form-field-entry, fieldset, .field, .form-group") ||
-      textarea.parentElement;
+    const platform = window.__CLIFF_ATS_SELECTORS__?.detectPlatform(window.location.hostname);
+    const containerSel = (platform?.fieldContainerSelectors || ["fieldset", ".field", ".form-group"]).join(", ");
+    const container = textarea.closest(containerSel) || textarea.parentElement;
     const hintText = container?.innerText || "";
     const charMatch = hintText.match(/\b(\d{2,5})\s*(?:char(?:acter)?s?)\b/i);
     if (charMatch) return Math.min(10000, Math.max(50, parseInt(charMatch[1], 10)));

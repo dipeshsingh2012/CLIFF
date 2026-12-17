@@ -39,7 +39,7 @@ BROWSER_HEADERS = {
 
 def _extract_company_from_url_or_title(url: str, title: str, og_site_name: Optional[str] = None) -> str:
     """Heuristic extraction of company name from URL domain or title."""
-    if og_site_name and og_site_name.lower() not in ["linkedin", "greenhouse", "lever", "workday", "ashby"]:
+    if og_site_name and og_site_name.lower() not in ["linkedin", "greenhouse", "lever", "workday", "ashby", "rippling"]:
         logger.debug(f"[Scraper Extractor] Company resolved from og:site_name: '{og_site_name.strip()}'")
         return og_site_name.strip()
 
@@ -64,6 +64,12 @@ def _extract_company_from_url_or_title(url: str, title: str, og_site_name: Optio
         if path_parts:
             company = path_parts[0].replace("-", " ").capitalize()
             logger.debug(f"[Scraper Extractor] Ashby path company extraction: '{company}'")
+            return company
+    elif parsed.netloc.lower() == "ats.rippling.com":
+        path_parts = [p for p in parsed.path.split("/") if p]
+        if path_parts:
+            company = path_parts[0].replace("-", " ").replace("_", " ").strip().title()
+            logger.debug("[Scraper Extractor] Rippling path company extraction: '%s'", company)
             return company
 
     # Parse title heuristics: "Job Title at Company", "Company - Job Title", "Job Title | Company"

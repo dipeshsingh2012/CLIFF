@@ -97,6 +97,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     currentUrl.includes("lever.co") ||
     currentUrl.includes("myworkdayjobs.com") ||
     currentUrl.includes("myworkday.com") ||
+    currentUrl.includes("ats.rippling.com") ||
     currentUrl.includes("apply") ||
     currentUrl.includes("application")
   ) {
@@ -108,6 +109,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       detectionPill.innerText = "Lever ATS";
     } else if (currentUrl.includes("myworkday")) {
       detectionPill.innerText = "Workday ATS";
+    } else if (currentUrl.includes("ats.rippling.com")) {
+      detectionPill.innerText = "Rippling Job";
     } else {
       detectionPill.innerText = "ATS Form Detected";
     }
