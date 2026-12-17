@@ -21,6 +21,7 @@ description: Core workspace rules for CLIFF (plan-first gate, atomic edits, craf
 
 ## 2. Craftsmanship & Size Caps
 - **Style & reuse**: Mirror local idioms (`backend/ai_engine.py`, `backend/scraper.py`, `backend/database.py`, `frontend/src/api.js`). Search existing backend modules and `frontend/src/components/` before adding new helpers.
+- **DRY & shared abstractions**: Never copy-paste an existing React component, backend service, or prompt pipeline for a sibling feature (e.g., Master Resume Coach vs. Job Studio Co-Pilot). Parameterize or extract a shared component/helper (via props, config maps, or shared functions) before creating a new file; keep thin wrappers only when domain boundaries genuinely diverge.
 - **Decoupling**: Keep `backend/main.py` routes thin (HTTP/DI/status only) and extract new domain logic into focused modules in `backend/` rather than growing `main.py`; never couple LLM prompts to DB sessions. Keep React components presentational and route all HTTP calls through `frontend/src/api.js`.
 - **Size caps**: **≤ 50 lines/function**, **≤ 200 lines/React component**—decompose immediately when exceeded.
 - **Naming & comments**: `camelCase`/`PascalCase` (JS/JSX), boolean prefixes `is`/`has`/`can`/`should`; named constants over magic numbers; guard edge cases early (see `.agents/rules/python-style.md` for Python naming, typing, and docstrings).

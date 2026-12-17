@@ -22,3 +22,6 @@ description: "Apply when working on CLIFF jobs, match scoring, resume upload/GCS
 ## Scraper, In-App Proxy & Chrome Extension
 - **Safe scraping & reader fallback:** Route URL extraction and proxy rewriting through `backend/scraper.py` (`fetch_and_parse_url`, `rewrite_html_for_proxy`, `generate_reader_mode_html`). Always validate URLs against SSRF targets and sanitize HTML before serving to `InAppBrowser.jsx`.
 - **MV3 extension safety:** Keep `extension/background.js` stateless (`chrome.storage` + `chrome.alarms`). In `content-scraper.js`, `content-autofill.js`, and `content-workday.js`, construct DOM nodes safely (never inject scraped or LLM text via `innerHTML`) and never overwrite fields the user has already edited without explicit trigger.
+
+## Resume Tailoring & Co-Pilot Grounding
+- **Preserve real current designation:** In `tailored_summary` and co-pilot rewrites, always anchor on the candidate's actual current designation from their experience blocks—never parrot or claim the target JD's exact job title unless the candidate already holds it. Align to the JD through truthful domain scope, matched skills, and proven outcomes.
