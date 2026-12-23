@@ -32,8 +32,18 @@ from models import (
     ResumeUploadTask,
     JobLearningModule,
     TailoredResume,
+    CoverLetter,
     JobMatchCache,
     DraftGenerationLog,
+)
+from cover_letter_service import (
+    build_cover_letter_docx,
+    build_cover_letter_print_html,
+    cover_letter_export_filename,
+    get_cover_letter_for_job,
+    serialize_cover_letter,
+    update_cover_letter_content,
+    upsert_cover_letter,
 )
 from database import engine, create_db_and_tables, get_session
 from draft_pipeline import (
@@ -159,8 +169,8 @@ app.add_middleware(
         "https://cliff-one-beryl.vercel.app",
         "https://www.linkedin.com",
         "https://linkedin.com",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
+        "http://localhost:8080",
+        "http://127.0.0.1:8080",
         "http://localhost:3000",
     ],
     allow_origin_regex=r"https?://.*",
@@ -512,6 +522,15 @@ class CoverLetterPayload(BaseModel):
     job_description: Optional[str] = ""
     tone: Optional[str] = "Confident & Professional"
     hiring_manager: Optional[Dict[str, Any]] = None
+
+
+class CoverLetterUpdatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    subject_line: Optional[str] = PydanticField(default=None, max_length=500)
+    cover_letter: Optional[str] = PydanticField(default=None, max_length=20000)
+    recruiter_dm: Optional[str] = PydanticField(default=None, max_length=5000)
+    key_hooks: Optional[List[str]] = PydanticField(default=None, max_length=20)
+    tone: Optional[str] = PydanticField(default=None, max_length=120)
 
 
 class DraftAnswerPayload(BaseModel):
@@ -1567,19 +1586,24 @@ def delete_job(job_id: int, session: Session = Depends(get_session)):
     tailored_resumes = session.exec(select(TailoredResume).where(TailoredResume.job_id == job.id)).all()
     for tr in tailored_resumes:
         session.delete(tr)
+
+    cover_letters = session.exec(select(CoverLetter).where(CoverLetter.job_id == job.id)).all()
+    for cl in cover_letters:
+        session.delete(cl)
     session.flush()
 
     # 2. Delete parent job
     session.delete(job)
     session.commit()
     logger.info(
-        "[Job Delete] Deleted Job ID=%s ('%s' @ '%s'): cascaded %s intelligence, %s LMS modules, %s tailored resumes.",
+        "[Job Delete] Deleted Job ID=%s ('%s' @ '%s'): cascaded %s intelligence, %s LMS modules, %s tailored resumes, %s cover letters.",
         job_id,
         title,
         company,
         len(intels),
         len(modules),
         len(tailored_resumes),
+        len(cover_letters),
     )
     return {"message": "Job deleted successfully", "id": job_id}
 
@@ -2215,29 +2239,101 @@ def api_cover_letter(payload: CoverLetterPayload, session: Session = Depends(get
     description = payload.job_description
     hiring_manager = payload.hiring_manager
 
+    matched_job = None
     if payload.job_id:
-        job = session.get(Job, payload.job_id)
-        if job:
-            title = title or job.title
-            company = company or job.company
-            description = description or job.raw_description
-            if not hiring_manager and job.hiring_manager:
-                hiring_manager = job.hiring_manager
+        matched_job = session.get(Job, payload.job_id)
+        if matched_job:
+            title = title or matched_job.title
+            company = company or matched_job.company
+            description = description or matched_job.raw_description
+            if not hiring_manager and matched_job.hiring_manager:
+                hiring_manager = matched_job.hiring_manager
 
-    logger.info(f"[AI Cover Letter] Generating cover letter for '{title}' @ '{company}' (candidate='{profile.full_name}', tone='{payload.tone}', hm={bool(hiring_manager)})")
+    resolved_tone = payload.tone or "Confident & Professional"
+    logger.info(f"[AI Cover Letter] Generating cover letter for '{title}' @ '{company}' (candidate='{profile.full_name}', tone='{resolved_tone}', hm={bool(hiring_manager)})")
     result = generate_cover_letter(
         user_profile=profile.model_dump(),
         job_title=title or "Software Engineer",
         company=company or "Company",
         job_description=description or "",
-        tone=payload.tone or "Confident & Professional",
+        tone=resolved_tone,
         hiring_manager=hiring_manager
     )
     duration_ms = (time.perf_counter() - start_time) * 1000.0
     letter_words = len(result.get("cover_letter", "").split())
     email_words = len(result.get("recruiter_dm", "").split())
     logger.info(f"[AI Cover Letter] Completed in {duration_ms:.1f}ms: cover_letter={letter_words} words, recruiter_dm={email_words} words.")
+
+    if matched_job:
+        saved = upsert_cover_letter(
+            session=session,
+            job_id=matched_job.id,
+            job_title=title or matched_job.title,
+            company=company or matched_job.company,
+            tone=resolved_tone,
+            generated=result,
+        )
+        return serialize_cover_letter(saved)
     return result
+
+
+@app.get("/api/jobs/{job_id}/cover-letter")
+def get_job_cover_letter(job_id: int, session: Session = Depends(get_session)):
+    """Fetches the persisted CoverLetter for a tracked job."""
+    record = get_cover_letter_for_job(session, job_id)
+    if not record:
+        raise HTTPException(status_code=404, detail=f"No cover letter found for job {job_id}")
+    return serialize_cover_letter(record)
+
+
+@app.put("/api/jobs/{job_id}/cover-letter")
+def update_job_cover_letter(
+    job_id: int,
+    payload: CoverLetterUpdatePayload,
+    session: Session = Depends(get_session),
+):
+    """Saves inline edits to a persisted CoverLetter."""
+    record = get_cover_letter_for_job(session, job_id)
+    if not record:
+        raise HTTPException(status_code=404, detail=f"No cover letter found for job {job_id}")
+    updated = update_cover_letter_content(
+        session=session,
+        record=record,
+        subject_line=payload.subject_line,
+        cover_letter=payload.cover_letter,
+        recruiter_dm=payload.recruiter_dm,
+        key_hooks=payload.key_hooks,
+        tone=payload.tone,
+    )
+    return serialize_cover_letter(updated)
+
+
+@app.get("/api/jobs/{job_id}/cover-letter/export")
+def export_job_cover_letter(
+    job_id: int,
+    format: str = "docx",
+    session: Session = Depends(get_session),
+):
+    """Exports a persisted CoverLetter as an ATS-safe DOCX or printable HTML (for PDF)."""
+    fmt = (format or "docx").strip().lower()
+    if fmt not in {"docx", "html"}:
+        raise HTTPException(status_code=400, detail="Unsupported export format. Use 'docx' or 'html'.")
+    record = get_cover_letter_for_job(session, job_id)
+    if not record:
+        raise HTTPException(status_code=404, detail=f"No cover letter found for job {job_id}")
+    profile = session.exec(select(UserProfile)).first()
+
+    if fmt == "docx":
+        docx_bytes = build_cover_letter_docx(profile, record)
+        filename = cover_letter_export_filename(profile.full_name if profile else "Candidate", record.company, "docx")
+        return Response(
+            content=docx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    html_doc = build_cover_letter_print_html(profile, record)
+    return HTMLResponse(content=html_doc, status_code=200)
 
 
 def _resolve_saved_job(session: Session, job_id: Optional[int], job_url: str) -> Optional[Job]:

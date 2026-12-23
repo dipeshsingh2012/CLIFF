@@ -429,6 +429,51 @@ export function getMasterResumeExportUrl(format = "docx") {
   return `${getApiBase()}/master-resume/export?format=${encodeURIComponent(format)}`;
 }
 
+export async function getCoverLetter(jobId) {
+  const start = performance.now();
+  logApi("REQUEST", `GET /jobs/${jobId}/cover-letter`);
+  try {
+    const res = await fetch(`${API_BASE}/jobs/${jobId}/cover-letter`);
+    if (res.status === 404) {
+      return null;
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}: Failed to fetch cover letter`);
+    const data = await res.json();
+    const elapsed = (performance.now() - start).toFixed(1);
+    logApi("RESPONSE", `GET /jobs/${jobId}/cover-letter -> v${data.version || 1} (${elapsed}ms)`);
+    return data;
+  } catch (err) {
+    const elapsed = (performance.now() - start).toFixed(1);
+    console.error(`[CLIFF API] GET /jobs/${jobId}/cover-letter error (${elapsed}ms):`, err);
+    throw err;
+  }
+}
+
+export async function updateCoverLetter(jobId, payload) {
+  const start = performance.now();
+  logApi("REQUEST", `PUT /jobs/${jobId}/cover-letter`);
+  try {
+    const res = await fetch(`${API_BASE}/jobs/${jobId}/cover-letter`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}: Failed to update cover letter`);
+    const data = await res.json();
+    const elapsed = (performance.now() - start).toFixed(1);
+    logApi("RESPONSE", `PUT /jobs/${jobId}/cover-letter -> v${data.version || 1} (${elapsed}ms)`);
+    return data;
+  } catch (err) {
+    const elapsed = (performance.now() - start).toFixed(1);
+    console.error(`[CLIFF API] PUT /jobs/${jobId}/cover-letter error (${elapsed}ms):`, err);
+    throw err;
+  }
+}
+
+export function getCoverLetterExportUrl(jobId, format = "docx") {
+  return `${getApiBase()}/jobs/${jobId}/cover-letter/export?format=${encodeURIComponent(format)}`;
+}
+
 export async function generateCoverLetter(payload) {
   const start = performance.now();
   logApi("REQUEST", `POST /ai/cover-letter ('${payload.job_title}' @ '${payload.company}')`);

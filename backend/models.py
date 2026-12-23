@@ -146,6 +146,22 @@ class TailoredResume(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
+class CoverLetter(SQLModel, table=True):
+    """Persisted per-job cover letter and recruiter outreach DM."""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    job_id: int = Field(foreign_key="job.id", index=True)
+    job_title: str = Field(default="")
+    company: str = Field(default="")
+    tone: str = Field(default="Confident & Professional")
+    subject_line: str = Field(default="", sa_column=Column(Text))
+    cover_letter: str = Field(default="", sa_column=Column(Text))
+    recruiter_dm: str = Field(default="", sa_column=Column(Text))
+    key_hooks: List[str] = Field(default=[], sa_column=Column(JSON))
+    version: int = Field(default=1)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
 class JobMatchCache(SQLModel, table=True):
     """Caches Step-1 JD-to-Resume extraction per (user_id, job_id) or (user_id, job_url_hash, resume_fingerprint)."""
     id: Optional[int] = Field(default=None, primary_key=True)

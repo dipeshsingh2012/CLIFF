@@ -292,6 +292,36 @@ class APITestCase(unittest.TestCase):
         self.assertIn("Senior Backend Engineer", summary)
         self.assertNotIn("Principal Solutions Architect", summary)
 
+    def test_tailor_resume_forbids_metric_placeholders(self):
+        from backend.ai_engine import tailor_resume
+
+        captured = {}
+
+        def _fake_llm(prompt, **_kwargs):
+            captured["prompt"] = prompt
+            return None
+
+        with patch("backend.ai_engine._call_llm_json", side_effect=_fake_llm):
+            result = tailor_resume(
+                master_resume="Engineering Manager leading platform teams.",
+                job_title="Engineering Manager",
+                company="SyncVR Medical",
+                job_description="Lead healthcare engineering teams.",
+                matched_skills=["Engineering Management"],
+                missing_skills=["Unity"],
+                experience_blocks=[],
+            )
+
+        self.assertIn("ZERO PLACEHOLDERS & ZERO FORCED METRICS", captured.get("prompt", ""))
+        all_bullets = [
+            bullet
+            for exp in result.get("tailored_experience", [])
+            for bullet in (exp.get("bullets") or [])
+        ]
+        for bullet in all_bullets:
+            self.assertNotIn("[X%]", bullet)
+            self.assertNotIn("[X]", bullet)
+
     def test_resume_copilot_endpoint_happy_path_and_validation(self):
         # 1. Create a job and tailored resume
         job_res = self.client.post(
@@ -374,6 +404,96 @@ class APITestCase(unittest.TestCase):
 
         # Cleanup
         self.assertEqual(self.client.delete(f"/api/jobs/{job_id}").status_code, 200)
+
+    def test_cover_letter_persistence_lifecycle_and_validation(self):
+        job_res = self.client.post(
+            "/api/jobs",
+            json={
+                "title": "Engineering Manager",
+                "company": "SyncVR Medical",
+                "location": "India",
+                "url": "https://www.linkedin.com/jobs/view/cover-letter-persist-test/",
+                "raw_description": "Lead healthcare engineering teams building VR medical platforms.",
+                "source": "LinkedIn",
+            },
+        )
+        self.assertEqual(job_res.status_code, 200)
+        job_id = job_res.json()["job"]["id"]
+
+        # 1. Missing before generation -> 404
+        self.assertEqual(self.client.get(f"/api/jobs/{job_id}/cover-letter").status_code, 404)
+
+        mock_generated = {
+            "subject_line": "Application: Engineering Manager - SyncVR Medical",
+            "cover_letter": "Dear SyncVR Medical team,\n\nI lead healthcare engineering teams.",
+            "recruiter_dm": "Hi! Excited about the Engineering Manager role at SyncVR Medical.",
+            "key_hooks": ["Healthcare leadership", "AI integration"],
+        }
+
+        # 2. Generate & persist v1
+        with patch("main.generate_cover_letter", return_value=mock_generated):
+            gen_res = self.client.post(
+                "/api/ai/cover-letter",
+                json={"job_id": job_id, "tone": "Executive & Strategic"},
+            )
+        self.assertEqual(gen_res.status_code, 200)
+        v1 = gen_res.json()
+        self.assertEqual(v1["job_id"], job_id)
+        self.assertEqual(v1["version"], 1)
+        self.assertEqual(v1["tone"], "Executive & Strategic")
+        self.assertEqual(v1["cover_letter"], mock_generated["cover_letter"])
+
+        # 3. GET returns persisted v1
+        get_res = self.client.get(f"/api/jobs/{job_id}/cover-letter")
+        self.assertEqual(get_res.status_code, 200)
+        self.assertEqual(get_res.json()["id"], v1["id"])
+        self.assertEqual(get_res.json()["version"], 1)
+
+        # 4. Regenerate increments to v2
+        with patch("main.generate_cover_letter", return_value={**mock_generated, "cover_letter": "Updated v2 body"}):
+            regen_res = self.client.post(
+                "/api/ai/cover-letter",
+                json={"job_id": job_id, "tone": "Confident & Professional"},
+            )
+        self.assertEqual(regen_res.status_code, 200)
+        self.assertEqual(regen_res.json()["version"], 2)
+        self.assertEqual(regen_res.json()["cover_letter"], "Updated v2 body")
+
+        # 5. PUT inline edit increments to v3
+        put_res = self.client.put(
+            f"/api/jobs/{job_id}/cover-letter",
+            json={"subject_line": "Custom Subject", "cover_letter": "Edited v3 body"},
+        )
+        self.assertEqual(put_res.status_code, 200)
+        self.assertEqual(put_res.json()["version"], 3)
+        self.assertEqual(put_res.json()["subject_line"], "Custom Subject")
+        self.assertEqual(put_res.json()["cover_letter"], "Edited v3 body")
+
+        # 6. Export DOCX & Print HTML (and 400/404 negative checks)
+        docx_res = self.client.get(f"/api/jobs/{job_id}/cover-letter/export?format=docx")
+        self.assertEqual(docx_res.status_code, 200)
+        self.assertIn("wordprocessingml", docx_res.headers.get("content-type", ""))
+        self.assertGreater(len(docx_res.content), 1000)
+
+        html_res = self.client.get(f"/api/jobs/{job_id}/cover-letter/export?format=html")
+        self.assertEqual(html_res.status_code, 200)
+        self.assertIn("Edited v3 body", html_res.text)
+        self.assertIn("window.print()", html_res.text)
+
+        self.assertEqual(self.client.get(f"/api/jobs/{job_id}/cover-letter/export?format=pdf").status_code, 400)
+        self.assertEqual(self.client.get("/api/jobs/999999/cover-letter/export?format=docx").status_code, 404)
+
+        # 7. Negative validation: extra forbidden field -> 422; unknown job -> 404
+        bad_put = self.client.put(
+            f"/api/jobs/{job_id}/cover-letter",
+            json={"cover_letter": "x", "unexpected_field": True},
+        )
+        self.assertEqual(bad_put.status_code, 422)
+        self.assertEqual(self.client.put("/api/jobs/999999/cover-letter", json={"cover_letter": "x"}).status_code, 404)
+
+        # 7. Cascade delete removes persisted cover letter
+        self.assertEqual(self.client.delete(f"/api/jobs/{job_id}").status_code, 200)
+        self.assertEqual(self.client.get(f"/api/jobs/{job_id}/cover-letter").status_code, 404)
 
 if __name__ == "__main__":
     unittest.main()

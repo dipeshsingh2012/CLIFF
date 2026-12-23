@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { 
   Sparkles, 
   FileText, 
@@ -9,9 +9,11 @@ import {
   RefreshCw, 
   Send,
   CheckCircle2,
-  Sliders
+  Sliders,
+  Download,
+  Printer
 } from "lucide-react";
-import { generateCoverLetter } from "../api";
+import { generateCoverLetter, getCoverLetter, getCoverLetterExportUrl } from "../api";
 import MiniLmsAcademy from "./MiniLmsAcademy";
 import ResumeBuilderPanel from "./ResumeBuilderPanel";
 
@@ -49,6 +51,30 @@ export default function StudioView({
   const [copiedKey, setCopiedKey] = useState(null);
 
   const visibleCoverLetter = coverLetterJobId === selectedJob?.id ? coverLetterData : null;
+  const isLoadingCoverLetter = Boolean(selectedJob?.id && coverLetterJobId !== selectedJob.id);
+
+  // Hydrate persisted cover letter whenever the selected job changes
+  useEffect(() => {
+    const targetJobId = selectedJob?.id;
+    if (!targetJobId) return undefined;
+    let isCancelled = false;
+    getCoverLetter(targetJobId)
+      .then((saved) => {
+        if (isCancelled) return;
+        setCoverLetterData(saved || null);
+        setCoverLetterJobId(targetJobId);
+        if (saved?.tone) setLocalTone(saved.tone);
+      })
+      .catch(() => {
+        if (!isCancelled) {
+          setCoverLetterData(null);
+          setCoverLetterJobId(targetJobId);
+        }
+      });
+    return () => {
+      isCancelled = true;
+    };
+  }, [selectedJob?.id]);
 
   // Handle generating cover letter
   const handleGenerateCoverLetter = async (jobTarget = selectedJob, currentTone = tone) => {
@@ -191,7 +217,7 @@ export default function StudioView({
             </button>
           </div>
 
-          {!visibleCoverLetter && !isGeneratingCoverLetter && (
+          {!visibleCoverLetter && !isGeneratingCoverLetter && !isLoadingCoverLetter && (
             <div className="bg-[#FAF8F5] border border-dashed border-stone-300 rounded-2xl p-12 text-center max-w-xl mx-auto space-y-3">
               <Mail className="w-10 h-10 text-[#C25E38] mx-auto" />
               <h3 className="text-base font-bold text-stone-900">Cover Letter & Recruiter Outreach Generator</h3>
@@ -214,18 +240,47 @@ export default function StudioView({
               
               {/* Full Cover Letter (8 cols) */}
               <div className="lg:col-span-8 bg-white border border-stone-200 rounded-2xl p-6 space-y-4 shadow-xs">
-                <div className="flex items-center justify-between pb-3 border-b border-stone-200">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-stone-200">
                   <div>
-                    <h3 className="text-sm font-bold text-stone-900">Application Cover Letter</h3>
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-sm font-bold text-stone-900">Application Cover Letter</h3>
+                      {coverLetterData.version && (
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-stone-100 text-stone-600 border border-stone-200">
+                          Saved v{coverLetterData.version}
+                        </span>
+                      )}
+                    </div>
                     <p className="text-xs text-stone-500 mt-0.5">{coverLetterData.subject_line}</p>
                   </div>
-                  <button
-                    onClick={() => handleCopy(coverLetterData.cover_letter, "cover_letter")}
-                    className="text-xs flex items-center space-x-1 text-stone-600 hover:text-stone-900 bg-stone-100 hover:bg-stone-200 px-3 py-1.5 rounded-lg border border-stone-200 transition-colors"
-                  >
-                    {copiedKey === "cover_letter" ? <Check className="w-3.5 h-3.5 text-[#2C6E49]" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copiedKey === "cover_letter" ? "Copied Letter" : "Copy Cover Letter"}</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleCopy(coverLetterData.cover_letter, "cover_letter")}
+                      className="text-xs flex items-center space-x-1 text-stone-600 hover:text-stone-900 bg-stone-100 hover:bg-stone-200 px-3 py-1.5 rounded-lg border border-stone-200 transition-colors"
+                    >
+                      {copiedKey === "cover_letter" ? <Check className="w-3.5 h-3.5 text-[#2C6E49]" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedKey === "cover_letter" ? "Copied" : "Copy"}</span>
+                    </button>
+                    <a
+                      href={getCoverLetterExportUrl(selectedJob.id, "docx")}
+                      download
+                      aria-label="Download cover letter as DOCX"
+                      className="text-xs font-semibold flex items-center space-x-1 text-stone-800 hover:text-stone-900 bg-stone-100 hover:bg-stone-200 px-3 py-1.5 rounded-lg border border-stone-200 transition-colors"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>DOCX</span>
+                    </a>
+                    <a
+                      href={getCoverLetterExportUrl(selectedJob.id, "html")}
+                      target="_blank"
+                      rel="noreferrer"
+                      aria-label="Open print-ready cover letter for PDF"
+                      className="text-xs font-semibold flex items-center space-x-1 text-stone-800 hover:text-stone-900 bg-stone-100 hover:bg-stone-200 px-3 py-1.5 rounded-lg border border-stone-200 transition-colors"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      <span>Print / PDF</span>
+                    </a>
+                  </div>
                 </div>
 
                 <div className="bg-[#FAF8F5] border border-stone-200 rounded-xl p-5 text-xs text-stone-800 leading-relaxed font-sans whitespace-pre-wrap">
