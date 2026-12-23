@@ -4,7 +4,7 @@
 
 CLIFF bridges the gap between job discovery and job application by combining:
 1. **FastAPI Backend (Port 8000)**: Local SQLite storage, AI intelligence parser, resume tailoring, cover letter generator, and ATS drafting engine.
-2. **React Dashboard (Port 5173)**: High-performance Kanban pipeline, side-by-side skill gap breakdown (Matched vs. Missing skills), and per-job AI Studio.
+2. **React Dashboard (Port 8080)**: High-performance Kanban pipeline, side-by-side skill gap breakdown (Matched vs. Missing skills), and per-job AI Studio.
 3. **Manifest V3 Chrome Extension**: One-click LinkedIn job scraper, ATS form-autofiller (Greenhouse, Lever, Workday, Ashby), inline AI textarea answer drafter, and background Workday session sync.
 
 > 📋 **Engineering Roadmap & Master Tracker**: See [MASTER_TRACKER.md](file:///home/dipes/projects/CLIFF/MASTER_TRACKER.md) for decision logs, multi-phase roadmap, and task status.
@@ -77,7 +77,7 @@ cd frontend
 npm install
 npm run dev
 ```
-- Dashboard: `http://localhost:5173`
+- Dashboard: `http://localhost:8080`
 
 ---
 

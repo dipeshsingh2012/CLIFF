@@ -6,7 +6,7 @@ project_id   = "your-gcp-project-id"
 region       = "us-central1"
 environment  = "prod"
 cors_origins = [
-  "http://localhost:5173",
+  "http://localhost:8080",
   "https://your-custom-domain.com"
 ]
 

@@ -15,7 +15,7 @@ description: Core workspace rules for CLIFF (plan-first gate, atomic edits, craf
 
 ## 1. Workflow & Dev Safety
 - **Contract-surface gate**: Before adding/altering a `SQLModel` table/column, FastAPI request/response contract, GCS/Terraform infra contract, Chrome extension manifest permission/message contract, or major UI view/route, write `docs/<slug>-design.md` (goals, reuse, contracts, edge cases, Mermaid, verification) + plan artifact (`RequestFeedback: true`) and wait for approval. *Exempt*: single-file bugfixes & internal refactors with unchanged contracts.
-- **No server restarts**: Never restart FastAPI/Uvicorn (`:8000`) or Vite (`:5173`) unless explicitly asked.
+- **No server restarts**: Never restart FastAPI/Uvicorn (`:8000`) or Vite (`:8080`) unless explicitly asked.
 - **Minimal HMR churn**: Batch all edits per file into **one atomic `edit_file`** (`Edits`). Avoid modifying `frontend/vite.config.js` unless asked.
 - **Ambiguity**: Clarify product/UX decisions briefly before assuming.
 

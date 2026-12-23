@@ -18,7 +18,7 @@ venv/bin/uvicorn main:app --host 0.0.0.0 --port 8000 --reload &
 BACKEND_PID=$!
 
 # 2. Start React Frontend
-echo "2️⃣ Starting Vite React Frontend on http://localhost:5173..."
+echo "2️⃣ Starting Vite React Frontend on http://localhost:8080..."
 cd "$SCRIPT_DIR/frontend"
 npm run dev -- --host &
 FRONTEND_PID=$!
@@ -27,7 +27,7 @@ trap "echo 'Stopping CLIFF services...'; kill $BACKEND_PID $FRONTEND_PID 2>/dev/
 
 echo ""
 echo "✅ CLIFF is running!"
-echo "   • React Dashboard: http://localhost:5173"
+echo "   • React Dashboard: http://localhost:8080"
 echo "   • FastAPI API Docs: http://localhost:8000/docs"
 echo "   • Chrome Extension: Load '$SCRIPT_DIR/extension' in chrome://extensions (Developer Mode)"
 echo ""
