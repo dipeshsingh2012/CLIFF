@@ -26,6 +26,7 @@ from resume_normalizer import (
     normalize_tailored_resume,
 )
 from resume_schemas import ResumeSchema
+from llm_telemetry import resolve_model_route, trace_llm_attempt
 
 load_dotenv()
 
@@ -221,75 +222,98 @@ def _call_llm_json_with_telemetry(
     from google.genai import types
     if model_override:
         models_to_try = [model_override]
-    elif operation in _PRO_OPERATIONS and PRO_MODEL != DRAFT_MODEL:
-        models_to_try = [PRO_MODEL, DRAFT_MODEL]
     else:
-        models_to_try = [DRAFT_MODEL]
+        routed_model, policy_fallbacks = resolve_model_route(operation, requested_model)
+        default_chain = (
+            [PRO_MODEL, DRAFT_MODEL]
+            if operation in _PRO_OPERATIONS and PRO_MODEL != DRAFT_MODEL
+            else [DRAFT_MODEL]
+        )
+        models_to_try = list(dict.fromkeys([routed_model, *policy_fallbacks, *default_chain]))
 
     last_error = "No response from Vertex AI Gemini"
     total_duration_ms = 0.0
-    for model_name in models_to_try:
+    for attempt_idx, model_name in enumerate(models_to_try):
         start_time = time.perf_counter()
         try:
-            config_kwargs: Dict[str, Any] = {
-                "response_mime_type": "application/json",
-                "system_instruction": system_instruction or "You are CLIFF, an expert career intelligence AI. Return valid, well-formed JSON only.",
-                "temperature": temperature,
-            }
-            if response_schema is not None:
-                config_kwargs["response_schema"] = response_schema
-            if thinking_level:
-                config_kwargs["thinking_config"] = types.ThinkingConfig(
-                    thinking_level=thinking_level.upper()
+            with trace_llm_attempt(
+                operation=operation,
+                model_name=model_name,
+                attempt_index=attempt_idx,
+                prompt=prompt,
+            ) as span:
+                config_kwargs: Dict[str, Any] = {
+                    "response_mime_type": "application/json",
+                    "system_instruction": system_instruction or "You are CLIFF, an expert career intelligence AI. Return valid, well-formed JSON only.",
+                    "temperature": temperature,
+                }
+                if response_schema is not None:
+                    config_kwargs["response_schema"] = response_schema
+                if thinking_level:
+                    config_kwargs["thinking_config"] = types.ThinkingConfig(
+                        thinking_level=thinking_level.upper()
+                    )
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(**config_kwargs),
                 )
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(**config_kwargs),
-            )
-            duration_ms = (time.perf_counter() - start_time) * 1000.0
-            total_duration_ms += duration_ms
-            prompt_toks, cand_toks = _extract_usage_counts(response)
-            if response.text:
-                parsed = _safe_parse_json(response.text)
-                if parsed is not None:
-                    if response_schema is not None:
-                        try:
-                            parsed = response_schema.model_validate(parsed).model_dump()
-                        except Exception as val_exc:
-                            logger.warning(
-                                "[AI Engine] provider=vertex_gemini model=%s operation=%s state=schema_validation_warning error=%s",
-                                model_name,
-                                operation,
-                                val_exc,
-                            )
-                    telemetry = {
-                        "model": model_name,
-                        "requested_model": requested_model,
-                        "provider": "vertex_gemini",
-                        "error": None,
-                        "latency_ms": round(duration_ms, 1),
-                        "prompt_token_count": prompt_toks,
-                        "candidates_token_count": cand_toks,
-                    }
-                    logger.info(
-                        "[AI Engine] provider=vertex_gemini model=%s operation=%s duration_ms=%.1f prompt_tokens=%s cand_tokens=%s",
+                duration_ms = (time.perf_counter() - start_time) * 1000.0
+                total_duration_ms += duration_ms
+                prompt_toks, cand_toks = _extract_usage_counts(response)
+                if response.text:
+                    parsed = _safe_parse_json(response.text)
+                    if parsed is not None:
+                        if response_schema is not None:
+                            try:
+                                parsed = response_schema.model_validate(parsed).model_dump()
+                            except Exception as val_exc:
+                                logger.warning(
+                                    "[AI Engine] provider=vertex_gemini model=%s operation=%s state=schema_validation_warning error=%s",
+                                    model_name,
+                                    operation,
+                                    val_exc,
+                                )
+                        span.record_output(
+                            output=response.text[:4000],
+                            prompt_tokens=prompt_toks,
+                            completion_tokens=cand_toks,
+                            total_tokens=prompt_toks + cand_toks,
+                        )
+                        telemetry = {
+                            "model": model_name,
+                            "requested_model": requested_model,
+                            "provider": "vertex_gemini",
+                            "error": None,
+                            "latency_ms": round(duration_ms, 1),
+                            "prompt_token_count": prompt_toks,
+                            "candidates_token_count": cand_toks,
+                            "trace_id": span.trace_id,
+                        }
+                        logger.info(
+                            "[AI Engine] provider=vertex_gemini model=%s operation=%s duration_ms=%.1f prompt_tokens=%s cand_tokens=%s trace_id=%s",
+                            model_name,
+                            operation,
+                            duration_ms,
+                            prompt_toks,
+                            cand_toks,
+                            span.trace_id,
+                        )
+                        return parsed, telemetry
+                    last_error = f"JSON parse failed for model {model_name}"
+                    span.status = "parse_error"
+                    span.error_type = "JSONParseError"
+                    span.error_message = last_error
+                    logger.warning(
+                        "[AI Engine] provider=vertex_gemini model=%s operation=%s state=json_parse_failed snippet=%s",
                         model_name,
                         operation,
-                        duration_ms,
-                        prompt_toks,
-                        cand_toks,
+                        response.text[:160],
                     )
-                    return parsed, telemetry
-                last_error = f"JSON parse failed for model {model_name}"
-                logger.warning(
-                    "[AI Engine] provider=vertex_gemini model=%s operation=%s state=json_parse_failed snippet=%s",
-                    model_name,
-                    operation,
-                    response.text[:160],
-                )
-            else:
-                last_error = f"Empty response text from model {model_name}"
+                else:
+                    last_error = f"Empty response text from model {model_name}"
+                    span.status = "empty_response"
+                    span.error_message = last_error
         except Exception as exc:
             duration_ms = (time.perf_counter() - start_time) * 1000.0
             total_duration_ms += duration_ms
@@ -521,7 +545,7 @@ def _build_grounded_fallback_experience(
             "is_current": True,
             "period": "Present",
             "bullets": [
-                f"Deliver production initiatives with {primary} aligned to {job_title or 'role'} goals, improving throughput by [X%].",
+                f"Deliver production initiatives with {primary} aligned to {job_title or 'role'} engineering goals.",
             ],
             "original_bullets": [],
             "skills_used": matched_skills[:5],
@@ -579,8 +603,8 @@ Tailor the candidate's resume specifically for "{job_title}" at "{company}".
 
 STRICT FACTUAL GROUNDING & QUALITY RULES (NON-NEGOTIABLE):
 1. NEVER invent employers, job titles, employment dates, degrees, or fabricated metrics/numbers.
-2. ACTION + CONTEXT + QUANTIFIED IMPACT FORMULA: Every experience bullet MUST follow Action Verb + Technical/Business Context + Quantified Impact.
-3. METRIC PLACEHOLDERS: Whenever a senior or leadership achievement lacks a concrete number in the raw input, insert an explicit bracketed placeholder (e.g. `[X%]`, `[X ms]`, `[$X]`, `[X teams]`) instead of writing a vague responsibility statement, and list each placeholder in `missing_metrics`.
+2. ACTION + CONTEXT + REAL OUTCOME: Write crisp, natural bullets using Action Verb + Technical/Business Context + Concrete Outcome. Preserve exact numbers and scale that already exist in the candidate's source experience; when a bullet has no number in the raw input, describe concrete architectural, operational, or business impact naturally without forcing metrics.
+3. ZERO PLACEHOLDERS & ZERO FORCED METRICS: NEVER insert bracketed placeholders like `[X%]`, `[X]`, `[X ms]`, `[$X]`, or `[X teams]` into bullets, and NEVER tack on artificial metric clauses where no numbers exist in the source resume. Leave `missing_metrics` as an empty list `[]`.
 4. VERB TENSE & VOICE:
    - If `is_current` is true (`end_date == "Present"`), start bullets with implied first-person PRESENT tense (`Lead`, `Drive`, `Architect`, `Build`).
    - If `is_current` is false, start bullets with PAST tense (`Led`, `Drove`, `Architected`, `Built`).
@@ -646,10 +670,10 @@ Full Master Resume:
 
 
 _BULLET_PRESET_PROMPTS: Dict[str, str] = {
-    "shorten": "Tighten this bullet to under 22 words using Action + Context + Quantified Impact.",
-    "quantify": "Restructure into Action + Context + Quantified Impact; if a metric is missing from the source text, insert an explicit bracketed placeholder like [X%], [X ms], or [$X] rather than fabricating a number.",
+    "shorten": "Tighten this bullet to under 22 words using Action + Context + Concrete Outcome, preserving any existing numbers without inventing new ones.",
+    "quantify": "Highlight concrete scope, scale, or measurable outcomes already supported by the source bullet; never fabricate numbers and never insert [X%] or [X] placeholders.",
     "ats_keywords": "Naturally incorporate relevant matched ATS keywords from the job description where truthful to the bullet.",
-    "leadership": "Elevate ownership, cross-functional influence, and architectural/business impact using Action + Context + Quantified Impact (use [X%] or [X teams] placeholders if metrics are missing).",
+    "leadership": "Elevate ownership, cross-functional influence, and architectural/business impact cleanly without fabricating numbers or inserting [X%] placeholders.",
 }
 
 
