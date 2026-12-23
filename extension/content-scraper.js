@@ -201,9 +201,11 @@
       }
     }
 
-    // C. Company Selectors
+    // C. Company Selectors (centralized in ats-selectors.js, iterating all matches to skip logo-only links)
     if (!company) {
-      const companySelectors = [
+      const selApi = window.__CLIFF_ATS_SELECTORS__;
+      const platformCfg = selApi?.detectPlatform(window.location.hostname);
+      const companySelectors = platformCfg?.companySelectors || [
         ".job-details-jobs-unified-top-card__company-name a",
         ".job-details-jobs-unified-top-card__company-name",
         ".jobs-unified-top-card__company-name a",
@@ -212,14 +214,25 @@
         "a.topcard__org-name-link",
         ".topcard__flavor--black-link",
         ".jobs-details-top-card__company-url",
+        'main a[href*="/company/"]',
         ".company-name"
       ];
-      for (const sel of companySelectors) {
-        const el = detailPane.querySelector(sel) || document.querySelector(sel);
-        if (el && el.innerText.trim()) {
-          company = el.innerText.trim();
-          if (el.tagName === "A" && el.href) companyUrl = el.href;
-          break;
+      if (selApi?.queryFirstCompany) {
+        const hit =
+          selApi.queryFirstCompany(companySelectors, detailPane) ||
+          selApi.queryFirstCompany(companySelectors, document);
+        if (hit) {
+          company = hit.text;
+          if (hit.href) companyUrl = hit.href;
+        }
+      } else {
+        for (const sel of companySelectors) {
+          const el = detailPane.querySelector(sel) || document.querySelector(sel);
+          if (el && el.innerText.trim()) {
+            company = el.innerText.trim();
+            if (el.tagName === "A" && el.href) companyUrl = el.href;
+            break;
+          }
         }
       }
     }
@@ -392,15 +405,32 @@
       rawDescription = rawDescription.replace(/Show\s+(more|less)\s*$/i, "").trim();
     }
 
-    // N. Fallbacks
+    // N. Fallbacks (document.title + LinkedIn SDUI body text parsing before hard defaults)
+    const selApi = window.__CLIFF_ATS_SELECTORS__;
+    const titleMeta = selApi?.parseDocumentTitle ? selApi.parseDocumentTitle(document.title) : null;
     if (!title) {
-      const docTitle = document.title.split("|")[0].split("-")[0].trim();
-      if (!/^\d+\s+jobs?\b/i.test(docTitle)) {
-        title = docTitle;
+      if (titleMeta?.title) {
+        title = titleMeta.title;
       } else {
-        title = "Job Opportunity";
+        const docTitle = document.title.split("|")[0].split("-")[0].trim();
+        title = !/^\d+\s+jobs?\b/i.test(docTitle) ? docTitle : "Job Opportunity";
       }
     }
+    if (!company && titleMeta?.company) {
+      company = titleMeta.company;
+    }
+    if (!location && titleMeta?.location) {
+      location = titleMeta.location;
+    }
+
+    if (sourcePlatform === "LinkedIn" && selApi?.extractLinkedinTextFields && (!company || !location || !rawDescription)) {
+      const bodyText = rawDescription || document.body.innerText || "";
+      const extracted = selApi.extractLinkedinTextFields(bodyText, title);
+      if (!company && extracted.company) company = extracted.company;
+      if (!location && extracted.location) location = extracted.location;
+      if (!rawDescription && extracted.description) rawDescription = extracted.description;
+    }
+
     if (!company) company = "Unknown Company";
     if (!location) location = "Remote / Unspecified";
     if (!rawDescription) {
@@ -511,7 +541,7 @@
       dock?.setActionBusy("save-job", "");
       dock?.showToast(`✓ Saved (${score}% Match)`, {
         color: "#34d399",
-        linkHref: "http://localhost:5173",
+        linkHref: "http://localhost:8080",
         linkText: "Dashboard",
         durationMs: 4500,
       });
