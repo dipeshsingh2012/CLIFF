@@ -264,7 +264,10 @@ class ResumeBuilderTestCase(unittest.TestCase):
                 "suggested_skills": ["Docker"],
                 "follow_up_questions": ["Want to mention container orchestration in Role 5?"],
             }
-            with patch("ai_engine._call_llm_json", return_value=mock_copilot):
+            with patch(
+                "ai_engine._call_llm_json_with_telemetry",
+                return_value=(mock_copilot, {"model": "gemini-2.5-flash", "provider": "vertex"}),
+            ):
                 res_cp = self.client.post(
                     f"/api/resumes/{resume_id}/copilot",
                     json={"messages": [{"role": "user", "content": "Add Docker"}], "focus_section": "skills"},
@@ -272,6 +275,7 @@ class ResumeBuilderTestCase(unittest.TestCase):
             self.assertEqual(res_cp.status_code, 200)
             cp_data = res_cp.json()
             self.assertEqual(cp_data["suggested_skills"], ["Docker"])
+            self.assertEqual(cp_data["model_name"], "gemini-2.5-flash")
             # All 6 roles must be preserved even though LLM only returned 1 edited role
             self.assertEqual(len(cp_data["suggested_experience"]), 6)
             self.assertEqual(

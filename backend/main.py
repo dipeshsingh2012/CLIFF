@@ -470,7 +470,7 @@ class MasterResumeUpdatePayload(BaseModel):
 
 class MasterRefineBulletPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    bullet: str = PydanticField(min_length=3, max_length=1500)
+    bullet: str = PydanticField(min_length=3, max_length=3000)
     instruction: str = PydanticField(min_length=2, max_length=300)
     role: str = PydanticField(default="", max_length=200)
     company: str = PydanticField(default="", max_length=160)
@@ -2091,6 +2091,7 @@ def api_coach_master_resume(
 ):
     """Multi-turn conversational AI Resume Coach: drafts style-matched bullets and asks follow-up questions."""
     profile = _get_or_init_profile(session)
+    sections = resolve_resume_sections(profile)
     exemplars = extract_style_exemplars(profile)
     result = coach_master_resume_turn(
         messages=[m.model_dump() for m in payload.messages],
@@ -2098,6 +2099,8 @@ def api_coach_master_resume(
         current_draft=payload.current_draft,
         existing_skills=list(profile.skills or []),
         style_exemplars=exemplars,
+        existing_experience=list(profile.experience_blocks or []),
+        existing_summary=str(sections.get("summary") or ""),
     )
     bullets_count = len((result.get("updated_draft") or {}).get("bullets") or [])
     logger.info(

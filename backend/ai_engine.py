@@ -1056,19 +1056,30 @@ def refine_master_bullet(
     exemplars = style_exemplars or {}
     sample_bullets = exemplars.get("sample_bullets") or []
     target_words = exemplars.get("avg_bullet_words") or 20
-    is_split = key == "split_bullets" or (key != "polish_summary" and len(bullet.split()) > 42)
+    is_summary = key == "polish_summary"
+    is_split = key == "split_bullets" or (not is_summary and len(bullet.split()) > 42)
 
-    style_block = (
-        f"EXISTING RESUME STYLE EXEMPLARS (mirror this exact voice, tense, formatting, and ~{target_words}-word bullet length):\n"
-        + "\n".join(f"- {b}" for b in sample_bullets[:5])
-        if sample_bullets
-        else f"Target crisp single-line resume bullets (~{target_words} words each, strong past-tense action verbs)."
-    )
-    split_note = (
-        "The input covers multiple initiatives. Decompose it into 2-5 separate crisp bullets in `refined_bullets` (each ~15-28 words, one achievement per bullet). Never return a single multi-sentence paragraph."
-        if is_split
-        else "Output a single concise bullet (15-28 words, no leading bullet character or markdown)."
-    )
+    if is_summary:
+        style_block = (
+            "Write in polished, executive prose (first-person implied, no 'I'/'my', no bullet points, no markdown). "
+            "Preserve the candidate's true seniority, core domains, and measurable achievements from the input."
+        )
+        split_note = (
+            "Output a cohesive 2-3 sentence executive professional summary (45-80 words) in `refined_bullet`. "
+            "Do NOT shorten it into a single 15-word bullet."
+        )
+    else:
+        style_block = (
+            f"EXISTING RESUME STYLE EXEMPLARS (mirror this exact voice, tense, formatting, and ~{target_words}-word bullet length):\n"
+            + "\n".join(f"- {b}" for b in sample_bullets[:5])
+            if sample_bullets
+            else f"Target crisp single-line resume bullets (~{target_words} words each, strong past-tense action verbs)."
+        )
+        split_note = (
+            "The input covers multiple initiatives. Decompose it into 2-5 separate crisp bullets in `refined_bullets` (each ~15-28 words, one achievement per bullet). Never return a single multi-sentence paragraph."
+            if is_split
+            else "Output a single concise bullet (15-28 words, no leading bullet character or markdown)."
+        )
 
     prompt = f"""
 You are a precision Executive Resume Editor.
@@ -1090,12 +1101,12 @@ Original Text:
 
 Return strict JSON:
 {{
-  "refined_bullet": "Primary rewritten text (or first bullet if split)",
+  "refined_bullet": "Primary rewritten text (full 2-3 sentence summary if polish_summary, or first bullet if split)",
   "refined_bullets": ["Bullet 1", "Bullet 2"],
   "rationale": "One short sentence explaining the improvement"
 }}
 """
-    result = _call_llm_json(prompt, operation="refine_master_bullet")
+    result, telemetry = _call_llm_json_with_telemetry(prompt, operation="refine_master_bullet")
     if result and isinstance(result, dict):
         raw_list = [str(b).strip().lstrip("•-* ") for b in (result.get("refined_bullets") or []) if str(b).strip()]
         primary = str(result.get("refined_bullet") or (raw_list[0] if raw_list else "")).strip().lstrip("•-* ")
@@ -1105,8 +1116,14 @@ Return strict JSON:
                 "refined_bullet": primary,
                 "refined_bullets": bullets_out,
                 "rationale": str(result.get("rationale") or "Refined to match your resume style.").strip(),
+                "model_name": telemetry.get("model") or "heuristic",
             }
 
+    logger.warning(
+        "[AI Engine] state=refine_master_bullet_fallback instruction=%s error=%s",
+        key,
+        telemetry.get("error"),
+    )
     cleaned = bullet.strip().lstrip("•-* ")
     if is_split:
         parts = _split_text_into_bullets(cleaned, max_bullets=5)
@@ -1114,6 +1131,7 @@ Return strict JSON:
             "refined_bullet": parts[0],
             "refined_bullets": parts,
             "rationale": f"Split dense paragraph into {len(parts)} crisp, scannable bullets (offline heuristic).",
+            "model_name": "heuristic",
         }
     if key == "shorten":
         words = cleaned.split()
@@ -1129,8 +1147,13 @@ Return strict JSON:
         rationale = "Normalized impact phrasing (offline heuristic)."
     else:
         refined = cleaned
-        rationale = "Preserved factual text (offline heuristic mode)."
-    return {"refined_bullet": refined, "refined_bullets": [refined], "rationale": rationale}
+        rationale = telemetry.get("error") or "Preserved factual text (offline heuristic mode)."
+    return {
+        "refined_bullet": refined,
+        "refined_bullets": [refined],
+        "rationale": rationale,
+        "model_name": "heuristic",
+    }
 
 
 def _heuristic_coach_turn(
@@ -1251,11 +1274,25 @@ def coach_master_resume_turn(
     current_draft: Optional[Dict[str, Any]] = None,
     existing_skills: Optional[List[str]] = None,
     style_exemplars: Optional[Dict[str, Any]] = None,
+    existing_experience: Optional[List[Dict[str, Any]]] = None,
+    existing_summary: str = "",
 ) -> Dict[str, Any]:
     """Runs one conversational AI Resume Coach turn: updates live style-matched draft & asks targeted follow-up questions."""
     exemplars = style_exemplars or {}
     style_section = _format_benchmark_section(exemplars)
     transcript = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in messages[-16:])
+    existing_exp_summary = [
+        {
+            "index": idx,
+            "role": str(b.get("role") or b.get("title") or "").strip(),
+            "company": str(b.get("company") or "").strip(),
+            "start_date": str(b.get("start_date") or "").strip(),
+            "end_date": str(b.get("end_date") or "").strip(),
+            "bullets": [str(x).strip() for x in (b.get("bullets") or []) if str(x).strip()],
+        }
+        for idx, b in enumerate(existing_experience or [])
+        if isinstance(b, dict)
+    ]
 
     prompt = f"""
 You are CLIFF's Executive Resume Coach conversing with a candidate to update their Master Resume.
@@ -1265,10 +1302,25 @@ Target section: "{target_section}" (experience, project, or summary).
 
 {_EXECUTIVE_GRAMMAR_AND_DEPTH_RULES}
 
+EXISTING MASTER RESUME SUMMARY:
+{existing_summary or "(none yet)"}
+
+EXISTING MASTER RESUME EXPERIENCE (READ CAREFULLY BEFORE DRAFTING):
+{json.dumps(existing_exp_summary, indent=2)}
+
 CONVERSATION & FORMATTING RULES:
-1. Never dump multiple initiatives into one long paragraph. Produce 5–7 separate, crisp, executive-grade bullets for senior/leadership roles (3–5 for IC/project blocks) matching the benchmark role above.
-2. STRICT GROUNDING: Never invent numbers, percentages, employers, titles, or dates. Use `[X%]` / `[X]` placeholders where numbers are missing AND ask 2–3 specific follow-up questions to draw them out.
-3. Preserve details from earlier turns and `current_draft` while weaving in any new facts from the user's latest message.
+1. ASSIMILATION VS NEW ROLE (CRITICAL):
+   - First check EXISTING MASTER RESUME EXPERIENCE above. If the user mentions an employer already on their resume (including shorthand like "HCA" matching "HCA Healthcare"), you are ASSIMILATING into that existing role:
+     * Set `"merge_mode": "assimilate"`.
+     * Copy that existing role's exact `role`, `company`, `start_date`, `end_date` into `updated_draft`.
+     * Read its existing bullets so you DO NOT repeat or overwrite what is already covered.
+     * Draft ONLY 1–2 concise, high-signal NEW bullets for the specific work the user just described (do NOT pad to 5–7 bullets).
+   - Only set `"merge_mode": "new"` and draft 4–6 bullets when the user is adding a brand-new employer/role not in EXISTING MASTER RESUME EXPERIENCE.
+2. STRICT GROUNDING & METRICS:
+   - Never invent numbers, percentages, employers, titles, or dates.
+   - If the user says they do NOT have metrics (e.g. "i dont have metrics", "no numbers"), NEVER output `[X]`, `[Y]`, `[X%]`, or any bracketed placeholders — write clean, grounded qualitative architecture/delivery bullets with ZERO brackets.
+   - Only ask 1–2 concise follow-up questions if concrete technical details (scope, stack, architecture, outcome) are genuinely missing; do NOT keep nagging for metrics once declined.
+3. Preserve confirmed details from earlier turns and `current_draft` while applying the user's latest feedback.
 
 Existing Profile Skills: {json.dumps((existing_skills or [])[:25])}
 Current Live Draft JSON: {json.dumps(current_draft or {})}
@@ -1278,15 +1330,15 @@ Conversation Transcript:
 
 Return strict JSON:
 {{
-  "assistant_message": "Warm, concise 1-2 sentence coaching reply acknowledging what you updated and inviting the user to answer the follow-up questions (or merge if happy).",
+  "assistant_message": "Warm, concise 1-2 sentence coaching reply acknowledging what you updated (and whether it will assimilate into an existing role) and inviting the user to merge or refine.",
+  "merge_mode": "assimilate or new",
   "follow_up_questions": [
-    "Specific question 1 targeting missing impact/metrics/dates",
-    "Specific question 2 targeting scale/architecture/stack"
+    "Optional specific question 1 (omit metric questions if user said no metrics)"
   ],
-  "draft_summary": "2-3 sentence summary if target_section=='summary', else empty string",
+  "draft_summary": "2-3 sentence executive summary if target_section=='summary' OR if the user asked to write/rephrase their summary, else empty string",
   "updated_draft": {{
-    "role": "Exact Role Title (for experience)",
-    "company": "Company Name (if provided, else empty string)",
+    "role": "Exact Role Title (copy existing title if assimilating)",
+    "company": "Exact Company Name (copy existing company if assimilating)",
     "name": "Project Name (for project)",
     "location": "Location if provided else empty",
     "start_date": "Start date if provided else empty",
@@ -1295,32 +1347,49 @@ Return strict JSON:
     "url": "URL if provided else empty",
     "skills_used": ["skill1", "skill2"],
     "tech_stack": ["tech1", "tech2"],
-    "bullets": ["Crisp style-matched bullet 1", "Crisp style-matched bullet 2", "Crisp style-matched bullet 3"]
+    "bullets": ["1-2 crisp new bullets when assimilating into an existing role; 4-6 only for a brand-new role"]
   }},
   "suggested_skills": ["New technical/domain skills mentioned by the user"],
   "is_ready_to_merge": true
 }}
 """
-    result = _call_llm_json(prompt, operation="coach_master_resume_turn")
+    result, telemetry = _call_llm_json_with_telemetry(prompt, operation="coach_master_resume_turn")
     if result and isinstance(result, dict):
-        draft_block = result.get("updated_draft") if target_section != "summary" else None
-        draft_summary = str(result.get("draft_summary") or "").strip() if target_section == "summary" else ""
+        raw_draft = result.get("updated_draft")
+        draft_summary = str(result.get("draft_summary") or result.get("suggested_summary") or "").strip()
+        if isinstance(raw_draft, dict) and isinstance(raw_draft.get("bullets"), list):
+            raw_draft["bullets"] = [str(b).strip().lstrip("•-* ") for b in raw_draft["bullets"] if str(b).strip()]
+        has_meaningful_block = isinstance(raw_draft, dict) and bool(
+            raw_draft.get("bullets") or raw_draft.get("role") or raw_draft.get("name")
+        )
+        effective_target = target_section
+        if draft_summary and (target_section == "summary" or not has_meaningful_block):
+            effective_target = "summary"
+            draft_block = None
+        else:
+            draft_block = raw_draft if has_meaningful_block else None
+
         questions = [str(q).strip() for q in (result.get("follow_up_questions") or []) if str(q).strip()][:3]
         skills = [str(s).strip() for s in (result.get("suggested_skills") or []) if str(s).strip()][:15]
         msg = str(result.get("assistant_message") or "Updated your draft based on what you shared.").strip()
-        if (target_section == "summary" and draft_summary) or (target_section != "summary" and isinstance(draft_block, dict)):
-            if isinstance(draft_block, dict) and isinstance(draft_block.get("bullets"), list):
-                draft_block["bullets"] = [str(b).strip().lstrip("•-* ") for b in draft_block["bullets"] if str(b).strip()]
+        merge_mode = str(result.get("merge_mode") or "new").strip().lower()
+        if merge_mode not in ("assimilate", "new"):
+            merge_mode = "new"
+        if draft_summary or draft_block is not None:
             return {
                 "assistant_message": msg,
+                "merge_mode": merge_mode,
                 "follow_up_questions": questions,
-                "target_section": target_section,
+                "target_section": effective_target,
                 "updated_draft": draft_block,
                 "draft_summary": draft_summary,
                 "suggested_skills": skills,
                 "is_ready_to_merge": bool(result.get("is_ready_to_merge", len(questions) == 0)),
+                "model_name": telemetry.get("model") or "heuristic",
             }
-    return _heuristic_coach_turn(messages, target_section, current_draft)
+    fallback = _heuristic_coach_turn(messages, target_section, current_draft)
+    fallback["model_name"] = "heuristic"
+    return fallback
 
 
 def _strip_metric_placeholders_from_experience(
@@ -1555,7 +1624,7 @@ Return STRICT JSON:
   "follow_up_questions": ["1-2 concise follow-up questions or next-step prompts"]
 }}
 """
-    result = _call_llm_json(prompt, operation="copilot_tailored_resume_turn")
+    result, telemetry = _call_llm_json_with_telemetry(prompt, operation="copilot_tailored_resume_turn")
     if result and isinstance(result, dict):
         msg = str(result.get("assistant_message") or "").strip()
         suggested_summary = str(result.get("suggested_summary") or "").strip()
@@ -1580,9 +1649,10 @@ Return STRICT JSON:
                 "suggested_experience": suggested_experience or None,
                 "suggested_skills": grounded_skills,
                 "follow_up_questions": questions,
+                "model_name": telemetry.get("model") or "heuristic",
             }
     logger.info("[ResumeCopilot] state=heuristic_fallback company=%s focus=%s", company, focus_section)
-    return _heuristic_tailored_copilot_turn(
+    fallback = _heuristic_tailored_copilot_turn(
         messages=messages,
         focus_section=focus_section,
         current_designation=current_designation,
@@ -1593,6 +1663,8 @@ Return STRICT JSON:
         matched_skills=highlighted_skills or profile_skills,
         missing_keywords=missing_keywords,
     )
+    fallback["model_name"] = "heuristic"
+    return fallback
 
 
 def _normalize_review_auto_fix(raw_fix: Any) -> Optional[Dict[str, Any]]:
@@ -1801,7 +1873,7 @@ Candidate Rough Notes:
 
 Return strict JSON:
 {{
-  "draft_summary": "2-3 sentence summary if target_section=='summary', else empty string",
+  "draft_summary": "2-3 sentence executive summary if target_section=='summary' OR if the user asked to write/rephrase their summary, else empty string",
   "draft_block": {{
     "role": "Role or Title",
     "company": "Company (for experience)",
