@@ -16,6 +16,7 @@ import {
 import { generateCoverLetter, getCoverLetter, getCoverLetterExportUrl } from "../api";
 import MiniLmsAcademy from "./MiniLmsAcademy";
 import ResumeBuilderPanel from "./ResumeBuilderPanel";
+import KeywordInsertionPanel from "./KeywordInsertionPanel";
 
 export default function StudioView({
   jobs,
@@ -135,7 +136,19 @@ export default function StudioView({
         </div>
 
         {/* Right: Studio Sub-tabs */}
-        <div className="flex items-center space-x-1 bg-stone-100 p-1 rounded-xl border border-stone-200">
+        <div className="flex flex-wrap items-center gap-1 bg-stone-100 p-1 rounded-xl border border-stone-200">
+          <button
+            onClick={() => setActiveSubTab("keywords")}
+            className={`flex items-center space-x-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all ${
+              activeSubTab === "keywords"
+                ? "bg-white text-stone-900 shadow-xs border border-stone-200/80 font-bold"
+                : "text-stone-600 hover:text-stone-900"
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5 text-[#2C6E49]" />
+            <span>Keyword Insertion</span>
+          </button>
+
           <button
             onClick={() => setActiveSubTab("resume")}
             className={`flex items-center space-x-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all ${
@@ -175,8 +188,26 @@ export default function StudioView({
 
       </div>
 
-      {/* Sub-Tab 1: Grounded Resume Builder */}
-      {activeSubTab === "resume" && <ResumeBuilderPanel job={selectedJob} />}
+      {/* Sub-Tab 0: Dedicated Keyword Insertion & Interactive Co-Pilot */}
+      {activeSubTab === "keywords" && (
+        <KeywordInsertionPanel
+          key={selectedJob.id}
+          job={selectedJob}
+          onOpenResume={() => setActiveSubTab("resume")}
+          onOpenRoadmap={() => setActiveSubTab("roadmap")}
+          onResumeUpdated={onSkillGraduated}
+        />
+      )}
+
+      {/* Sub-Tab 1: Focused Tailored Resume View & Editor */}
+      {activeSubTab === "resume" && (
+        <ResumeBuilderPanel
+          key={selectedJob.id}
+          job={selectedJob}
+          onOpenKeywords={() => setActiveSubTab("keywords")}
+          onResumeUpdated={onSkillGraduated}
+        />
+      )}
 
       {/* Sub-Tab 2: Cover Letter & Outreach */}
       {activeSubTab === "cover_letter" && (

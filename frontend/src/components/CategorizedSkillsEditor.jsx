@@ -1,16 +1,26 @@
 import React, { useState } from "react";
 import { Plus, X, ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Trash2 } from "lucide-react";
 import { MAX_SKILL_CATEGORIES, MAX_TOTAL_SKILLS, flattenSkillCategories } from "../types/resume";
+import {
+  addSkillsToCategory,
+  moveSkillChip,
+  deleteSkillChip,
+  editSkillChip,
+  addSkillCategory,
+  moveSkillCategory,
+} from "../utils/tailoredResumeActions";
 
 export default function CategorizedSkillsEditor({
   categories = [],
   onChangeCategories,
   compact = false,
+  maxTotalSkills = MAX_TOTAL_SKILLS,
 }) {
   const [newCategoryName, setNewCategoryName] = useState("");
   const [draftInputs, setDraftInputs] = useState({});
   const [editingChip, setEditingChip] = useState(null);
   const [editingValue, setEditingValue] = useState("");
+  const [catFeedback, setCatFeedback] = useState({});
 
   const totalSkills = flattenSkillCategories(categories).length;
 
@@ -20,73 +30,52 @@ export default function CategorizedSkillsEditor({
 
   const handleAddCategory = (e) => {
     e.preventDefault();
-    const label = newCategoryName.trim();
-    if (!label || categories.length >= MAX_SKILL_CATEGORIES) return;
-    if (categories.some((c) => c.category.toLowerCase() === label.toLowerCase())) return;
-    updateCategories([...categories, { category: label, items: [] }]);
-    setNewCategoryName("");
+    const next = addSkillCategory(categories, newCategoryName, MAX_SKILL_CATEGORIES);
+    if (next !== categories) {
+      updateCategories(next);
+      setNewCategoryName("");
+    }
   };
 
   const handleAddSkillsToCategory = (e, catIdx) => {
     e.preventDefault();
-    const raw = String(draftInputs[catIdx] || "");
-    const parts = raw.split(",").map((s) => s.trim()).filter(Boolean);
-    if (!parts.length) return;
-    const globalSeen = new Set(flattenSkillCategories(categories).map((s) => s.toLowerCase()));
-    const added = [];
-    for (const part of parts) {
-      if (totalSkills + added.length >= MAX_TOTAL_SKILLS) break;
-      const key = part.toLowerCase();
-      if (!globalSeen.has(key)) {
-        globalSeen.add(key);
-        added.push(part);
-      }
-    }
-    if (added.length > 0) {
-      const next = categories.map((c, idx) =>
-        idx === catIdx ? { ...c, items: [...c.items, ...added] } : c
-      );
+    const { categories: next, addedCount, movedCount, hitCap, dupCount } = addSkillsToCategory(
+      categories,
+      catIdx,
+      draftInputs[catIdx] || "",
+      maxTotalSkills
+    );
+    const catName = categories[catIdx]?.category || "category";
+    if (addedCount > 0 || movedCount > 0) {
       updateCategories(next);
+      const msgs = [];
+      if (movedCount > 0) msgs.push(`Moved ${movedCount} existing skill(s) into ${catName}.`);
+      if (hitCap) msgs.push(`Reached ${maxTotalSkills}-skill limit.`);
+      setCatFeedback({ [catIdx]: msgs.join(" ") });
+    } else if (hitCap) {
+      setCatFeedback({ [catIdx]: `Reached the ${maxTotalSkills}-skill limit. Remove a skill first.` });
+    } else if (dupCount > 0) {
+      setCatFeedback({ [catIdx]: `Already listed in ${catName}.` });
     }
     setDraftInputs((prev) => ({ ...prev, [catIdx]: "" }));
   };
 
   const handleMoveChip = (catIdx, itemIdx, dir) => {
-    const items = [...(categories[catIdx]?.items || [])];
-    const target = itemIdx + dir;
-    if (target < 0 || target >= items.length) return;
-    [items[itemIdx], items[target]] = [items[target], items[itemIdx]];
-    updateCategories(categories.map((c, i) => (i === catIdx ? { ...c, items } : c)));
+    updateCategories(moveSkillChip(categories, catIdx, itemIdx, dir));
   };
 
   const handleDeleteChip = (catIdx, itemIdx) => {
-    const next = categories.map((c, i) =>
-      i === catIdx ? { ...c, items: c.items.filter((_, j) => j !== itemIdx) } : c
-    );
-    updateCategories(next);
+    updateCategories(deleteSkillChip(categories, catIdx, itemIdx));
   };
 
   const handleCommitChipEdit = (catIdx, itemIdx) => {
-    const cleaned = editingValue.trim();
-    if (cleaned) {
-      const next = categories.map((c, i) => {
-        if (i !== catIdx) return c;
-        const items = [...c.items];
-        items[itemIdx] = cleaned;
-        return { ...c, items };
-      });
-      updateCategories(next);
-    }
+    updateCategories(editSkillChip(categories, catIdx, itemIdx, editingValue));
     setEditingChip(null);
     setEditingValue("");
   };
 
   const handleMoveCategory = (catIdx, dir) => {
-    const target = catIdx + dir;
-    if (target < 0 || target >= categories.length) return;
-    const next = [...categories];
-    [next[catIdx], next[target]] = [next[target], next[catIdx]];
-    updateCategories(next);
+    updateCategories(moveSkillCategory(categories, catIdx, dir));
   };
 
   return (
@@ -94,8 +83,8 @@ export default function CategorizedSkillsEditor({
       <div className="flex items-center justify-between text-[11px] text-stone-500">
         <span>
           {categories.length}/{MAX_SKILL_CATEGORIES} categories ·{" "}
-          <strong className={totalSkills > MAX_TOTAL_SKILLS ? "text-amber-700" : "text-stone-700"}>
-            {totalSkills}/{MAX_TOTAL_SKILLS}
+          <strong className={totalSkills > maxTotalSkills ? "text-amber-700" : "text-stone-700"}>
+            {totalSkills}/{maxTotalSkills}
           </strong>{" "}
           skills
         </span>
@@ -237,6 +226,11 @@ export default function CategorizedSkillsEditor({
                 <Plus className="w-3.5 h-3.5" />
               </button>
             </form>
+            {catFeedback[catIdx] && (
+              <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1">
+                {catFeedback[catIdx]}
+              </div>
+            )}
           </div>
         ))}
       </div>

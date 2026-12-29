@@ -1,7 +1,8 @@
 import React from "react";
-import { Lightbulb, TrendingUp, CheckCircle2, AlertCircle } from "lucide-react";
+import { Lightbulb, TrendingUp, CheckCircle2, AlertCircle, Plus, Check } from "lucide-react";
 import CategorizedSkillsEditor from "./CategorizedSkillsEditor";
 import { ensureSkillCategories } from "../types/resume";
+import { toggleKeywordInCategories } from "../utils/tailoredResumeActions";
 
 export default function ResumeAtsSidebar({
   baselineScore = 0,
@@ -15,6 +16,14 @@ export default function ResumeAtsSidebar({
 }) {
   const delta = tailoredScore - baselineScore;
   const categories = ensureSkillCategories(skillCategories, highlightedSkills);
+  const existingSkillSet = new Set(
+    categories.flatMap((cat) => (cat.items || []).map((s) => String(s || "").trim().toLowerCase()))
+  );
+
+  const handleToggleKeyword = (kw) => {
+    if (!onChangeSkillCategories) return;
+    onChangeSkillCategories(toggleKeywordInCategories(categories, kw));
+  };
 
   return (
     <div className="space-y-5">
@@ -71,19 +80,34 @@ export default function ResumeAtsSidebar({
 
         {missingKeywords.length > 0 && (
           <div className="pt-2 space-y-1.5">
-            <span className="text-[11px] font-semibold text-amber-700 flex items-center gap-1">
-              <AlertCircle className="w-3 h-3" />
-              Uncovered JD Keywords ({missingKeywords.length})
-            </span>
-            <div className="flex flex-wrap gap-1">
-              {missingKeywords.map((kw, idx) => (
-                <span
-                  key={idx}
-                  className="text-[11px] bg-amber-50 text-amber-800 border border-amber-200 px-2 py-0.5 rounded-md font-medium"
-                >
-                  {kw}
-                </span>
-              ))}
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold text-amber-700 flex items-center gap-1">
+                <AlertCircle className="w-3 h-3" />
+                Uncovered JD Keywords ({missingKeywords.length})
+              </span>
+              <span className="text-[10px] text-stone-400">Click to add / remove</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {missingKeywords.map((kw, idx) => {
+                const isAdded = existingSkillSet.has(String(kw || "").trim().toLowerCase());
+                return (
+                  <button
+                    key={idx}
+                    type="button"
+                    disabled={!onChangeSkillCategories}
+                    onClick={() => handleToggleKeyword(kw)}
+                    title={isAdded ? `Remove "${kw}" from resume skills` : `Add "${kw}" to resume skills`}
+                    className={`text-[11px] px-2 py-0.5 rounded-md font-medium border inline-flex items-center gap-1 transition-colors cursor-pointer ${
+                      isAdded
+                        ? "bg-[#F0F5F2] hover:bg-rose-50 text-[#2C6E49] hover:text-rose-700 border-[#C3D9CB] hover:border-rose-200"
+                        : "bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200"
+                    }`}
+                  >
+                    {isAdded ? <Check className="w-3 h-3" /> : <Plus className="w-3 h-3" />}
+                    <span>{kw}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}
@@ -97,6 +121,7 @@ export default function ResumeAtsSidebar({
         <CategorizedSkillsEditor
           categories={categories}
           onChangeCategories={onChangeSkillCategories}
+          maxTotalSkills={80}
           compact
         />
       </div>

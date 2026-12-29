@@ -5,12 +5,19 @@ const BADGE_STYLES = {
   Typo: "bg-rose-100 text-rose-800 border-rose-200",
   Grammar: "bg-amber-100 text-amber-900 border-amber-200",
   "Missing Metric": "bg-amber-100 text-amber-900 border-amber-200",
+  "Unbacked Skills": "bg-rose-100 text-rose-800 border-rose-200",
+  "Role Framing": "bg-amber-100 text-amber-900 border-amber-200",
+  "Timeline Overlap": "bg-rose-100 text-rose-800 border-rose-200",
   Length: "bg-stone-100 text-stone-700 border-stone-200",
   Education: "bg-sky-100 text-sky-800 border-sky-200",
   Skills: "bg-stone-100 text-stone-700 border-stone-200",
 };
 
-export default function PreExportQualityChecks({ warnings = [], onApplyFix }) {
+export default function PreExportQualityChecks({
+  warnings = [],
+  onApplyFix,
+  onFixWithCopilot = null,
+}) {
   const [dismissedIds, setDismissedIds] = useState([]);
   const [inlineInputs, setInlineInputs] = useState({});
   const [isExpanded, setIsExpanded] = useState(true);
@@ -50,21 +57,31 @@ export default function PreExportQualityChecks({ warnings = [], onApplyFix }) {
       role="status"
       className="bg-white border border-stone-200 rounded-2xl p-3.5 space-y-2.5 shadow-xs"
     >
-      <button
-        type="button"
-        onClick={() => setIsExpanded((v) => !v)}
-        className="w-full flex items-center justify-between gap-2 text-left"
-      >
-        <span className="text-xs font-bold text-stone-800 flex items-center gap-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={() => setIsExpanded((v) => !v)}
+          className="flex-1 flex items-center gap-1.5 text-left text-xs font-bold text-stone-800"
+        >
           <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-          Pre-Export Quality Checks ({activeIssues.length})
-        </span>
-        {isExpanded ? (
-          <ChevronUp className="w-3.5 h-3.5 text-stone-500 shrink-0" />
-        ) : (
-          <ChevronDown className="w-3.5 h-3.5 text-stone-500 shrink-0" />
+          <span>Pre-Export Quality Checks ({activeIssues.length})</span>
+          {isExpanded ? (
+            <ChevronUp className="w-3.5 h-3.5 text-stone-500 shrink-0 ml-1" />
+          ) : (
+            <ChevronDown className="w-3.5 h-3.5 text-stone-500 shrink-0 ml-1" />
+          )}
+        </button>
+        {onFixWithCopilot && (
+          <button
+            type="button"
+            onClick={() => onFixWithCopilot(activeIssues)}
+            className="shrink-0 inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-[#C25E38] hover:bg-[#B34B22] text-white transition-colors"
+          >
+            <Sparkles className="w-3 h-3" />
+            <span>Fix All with Co-Pilot</span>
+          </button>
         )}
-      </button>
+      </div>
 
       {isExpanded && (
         <div className="space-y-1.5">
@@ -141,6 +158,18 @@ export default function PreExportQualityChecks({ warnings = [], onApplyFix }) {
                     >
                       <Sparkles className="w-3 h-3" />
                       <span>Condense Role</span>
+                    </button>
+                  )}
+
+                  {onFixWithCopilot && (
+                    <button
+                      type="button"
+                      onClick={() => onFixWithCopilot([issue])}
+                      aria-label={`Fix ${badgeLabel} with Co-Pilot`}
+                      title="Fix this check with Co-Pilot"
+                      className="p-1.5 rounded-lg bg-[#FDF4EF] hover:bg-[#F7E5DA] text-[#B34B22] border border-[#F2D7C9] transition-colors"
+                    >
+                      <Sparkles className="w-3 h-3" />
                     </button>
                   )}
 

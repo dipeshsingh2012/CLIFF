@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { Send, RefreshCw, RotateCcw, ChevronDown, ChevronUp, MessageSquare } from "lucide-react";
 import CoachDraftPreview from "./CoachDraftPreview";
 
@@ -47,6 +47,7 @@ export default function MasterAiCoachPanel({
   const [questions, setQuestions] = useState(initial?.questions || []);
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState("");
+  const sectionRef = useRef(null);
 
   useEffect(() => {
     const saved = loadCoachSession(storageKey);
@@ -133,9 +134,16 @@ export default function MasterAiCoachPanel({
     setIsOpen(true);
     const nextTarget = externalPrompt.target || targetSection;
     setTargetSection(nextTarget);
-    setInput(externalPrompt.text);
+    if (sectionRef.current) {
+      sectionRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+    if (externalPrompt.autoSend) {
+      sendPromptText(externalPrompt.text, nextTarget);
+    } else {
+      setInput(externalPrompt.text);
+    }
     if (onConsumeExternalPrompt) onConsumeExternalPrompt();
-  }, [externalPrompt, targetSection, onConsumeExternalPrompt]);
+  }, [externalPrompt]);
 
   const handleSend = (e) => {
     if (e) e.preventDefault();
@@ -157,7 +165,7 @@ export default function MasterAiCoachPanel({
   };
 
   return (
-    <section className="bg-gradient-to-br from-[#FDF4EF] via-white to-white border border-[#F2D7C9] rounded-2xl p-5 space-y-3 shadow-xs">
+    <section ref={sectionRef} className="bg-gradient-to-br from-[#FDF4EF] via-white to-white border border-[#F2D7C9] rounded-2xl p-5 space-y-3 shadow-xs">
       <div className="flex items-center justify-between gap-2">
         <div>
           <h3 className="text-xs font-bold uppercase tracking-wider text-[#B34B22] flex items-center gap-1.5">

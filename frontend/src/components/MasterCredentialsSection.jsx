@@ -28,6 +28,7 @@ export default function MasterCredentialsSection({
         <CategorizedSkillsEditor
           categories={categories}
           onChangeCategories={onChangeSkillCategories}
+          maxTotalSkills={80}
         />
       </section>
 

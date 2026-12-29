@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Sparkles, Copy, Check, RefreshCw, Save, Download, Printer } from "lucide-react";
+import { Sparkles, Copy, Check, RefreshCw, Save, Download, Printer, FolderGit2, ExternalLink } from "lucide-react";
 import {
   tailorResume,
   getTailoredResume,
@@ -14,20 +14,29 @@ import ResumeLintBanner from "./ResumeLintBanner";
 import MasterAiCoachPanel from "./MasterAiCoachPanel";
 import { applyLintIssueFix, flattenSkillCategories, mergeLiveLintWarnings } from "../types/resume";
 
-const STUDIO_COPILOT_TARGETS = [
+const QUALITY_COPILOT_TARGETS = [
   { id: "general", label: "Full Resume" },
-  { id: "experience", label: "Experience" },
   { id: "summary", label: "Summary" },
-  { id: "skills", label: "Skills & Gaps" },
+  { id: "experience", label: "Experience" },
+  { id: "skills", label: "Skills" },
 ];
 
-const STUDIO_QUICK_PROMPTS = [
-  "Remove [X%] metric placeholders I don't have across all roles without inventing numbers",
-  "Keep my current designation in the summary instead of copying the JD title",
-  "How should I bridge the missing ATS keywords honestly?",
-];
+function buildQualityFixPrompt(issues) {
+  const list = (issues || []).map(
+    (w, i) => `${i + 1}. [${w.category_label || "Check"}] (${w.location || "Resume"}): ${w.message}`
+  );
+  return [
+    "Fix these Pre-Export Quality Checks on my tailored resume WITHOUT inventing employers, dates, or fake metrics:",
+    ...list,
+    "IMMEDIATELY return the concrete revised `suggested_summary`, `suggested_experience`, and/or `suggested_skills` so I can review and click Apply to Draft, plus ask any brief follow-up questions if needed.",
+  ].join("\n");
+}
 
-export default function ResumeBuilderPanel({ job }) {
+export default function ResumeBuilderPanel({
+  job,
+  onOpenKeywords = null,
+  onResumeUpdated = null,
+}) {
   const [resume, setResume] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
@@ -37,6 +46,7 @@ export default function ResumeBuilderPanel({ job }) {
   const [statusMessage, setStatusMessage] = useState("");
   const [copiedKey, setCopiedKey] = useState(null);
   const [copilotPrompt, setCopilotPrompt] = useState(null);
+  const [isQualityCopilotVisible, setIsQualityCopilotVisible] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -68,6 +78,7 @@ export default function ResumeBuilderPanel({ job }) {
       const data = await tailorResume({ job_id: job.id });
       setResume(data);
       setIsDirty(false);
+      if (onResumeUpdated) onResumeUpdated();
       setStatusMessage(`Generated v${data.version || 1} — grounded in your profile.`);
     } catch (err) {
       setStatusMessage(err.message || "Failed to generate tailored resume.");
@@ -89,6 +100,7 @@ export default function ResumeBuilderPanel({ job }) {
       });
       setResume(updated);
       setIsDirty(false);
+      if (onResumeUpdated) onResumeUpdated();
       setStatusMessage(`Saved! Live ATS score: ${updated.tailored_match_score}%.`);
     } catch (err) {
       setStatusMessage(err.message || "Failed to save edits.");
@@ -158,14 +170,25 @@ export default function ResumeBuilderPanel({ job }) {
         <p className="text-xs text-stone-600 leading-relaxed">
           Generate a persisted, editable resume for &ldquo;{job.title}&rdquo; at {job.company} grounded in your profile experience blocks, complete with live ATS re-scoring, per-bullet AI refinement, and DOCX/PDF export.
         </p>
-        <button
-          type="button"
-          onClick={handleGenerate}
-          className="bg-[#C25E38] hover:bg-[#B34B22] text-white font-bold text-xs px-5 py-2.5 rounded-xl shadow-xs transition-all active:scale-95 inline-flex items-center space-x-2"
-        >
-          <Sparkles className="w-4 h-4 fill-white" />
-          <span>Build Tailored Resume</span>
-        </button>
+        <div className="flex flex-wrap items-center justify-center gap-2.5">
+          <button
+            type="button"
+            onClick={handleGenerate}
+            className="bg-[#C25E38] hover:bg-[#B34B22] text-white font-bold text-xs px-5 py-2.5 rounded-xl shadow-xs transition-all active:scale-95 inline-flex items-center space-x-2"
+          >
+            <Sparkles className="w-4 h-4 fill-white" />
+            <span>Build Tailored Resume</span>
+          </button>
+          {onOpenKeywords && (
+            <button
+              type="button"
+              onClick={onOpenKeywords}
+              className="bg-[#EFF6F1] hover:bg-[#D4E8DC]/70 text-[#2C6E49] border border-[#D4E8DC] font-semibold text-xs px-4 py-2.5 rounded-xl transition-colors"
+            >
+              Open Keyword Insertion
+            </button>
+          )}
+        </div>
       </div>
     );
   }
@@ -236,54 +259,94 @@ export default function ResumeBuilderPanel({ job }) {
           setResume(patched);
           setIsDirty(true);
         }}
+        onFixWithCopilot={
+          resume.id
+            ? (issues) => {
+                setIsQualityCopilotVisible(true);
+                setCopilotPrompt({
+                  target: "general",
+                  text: buildQualityFixPrompt(issues),
+                  autoSend: true,
+                });
+              }
+            : null
+        }
       />
 
-      {resume.id && (
-        <MasterAiCoachPanel
-          title={`Resume Co-Pilot — ${job.company}`}
-          subtitle="Ask positioning questions, keep your real current title, or refine your summary & truthful skill coverage for this JD."
-          storageKey={`cliff.resumeCopilot.v1.${resume.id}`}
-          targets={STUDIO_COPILOT_TARGETS}
-          defaultTarget="general"
-          defaultOpen={false}
-          quickPrompts={STUDIO_QUICK_PROMPTS}
-          acceptLabel="Apply to Draft"
-          startPlaceholder="Ask to update experience bullets, remove [X%] placeholders, keep your title, or refine your full draft..."
-          replyPlaceholder="Follow up or request another revision..."
-          externalPrompt={copilotPrompt}
-          onConsumeExternalPrompt={() => setCopilotPrompt(null)}
-          onCoachTurn={({ messages, target_section }) =>
-            askResumeCopilot(resume.id, {
-              messages,
-              focus_section: target_section,
-              current_summary: resume.tailored_summary || "",
-              current_experience: resume.tailored_experience || [],
-              current_skills: resume.highlighted_skills || [],
-            })
-          }
-          onAcceptDraft={({ draft_summary, suggested_experience, suggested_skills }) => {
-            const next = { ...resume };
-            if (draft_summary) next.tailored_summary = draft_summary;
-            if (Array.isArray(suggested_experience) && suggested_experience.length > 0) {
-              next.tailored_experience = suggested_experience;
+      {resume.id && isQualityCopilotVisible && (
+        <div className="space-y-1.5">
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={() => setIsQualityCopilotVisible(false)}
+              className="text-[11px] text-stone-500 hover:text-stone-800 underline"
+            >
+              Hide Quality Co-Pilot
+            </button>
+          </div>
+          <MasterAiCoachPanel
+            title={`Quality Check Co-Pilot — ${job.company}`}
+            subtitle="Review and apply fixes for Pre-Export Quality Checks directly to your tailored resume."
+            storageKey={`cliff.qualityCopilot.v1.${resume.id}`}
+            targets={QUALITY_COPILOT_TARGETS}
+            defaultTarget="general"
+            defaultOpen={true}
+            acceptLabel="Apply & Re-Score"
+            startPlaceholder="Ask to fix quality checks, back up skills in bullets, or reframe for IC vs EM..."
+            replyPlaceholder="Reply with details or request another revision..."
+            externalPrompt={copilotPrompt}
+            onConsumeExternalPrompt={() => setCopilotPrompt(null)}
+            onCoachTurn={({ messages, target_section }) =>
+              askResumeCopilot(resume.id, {
+                messages,
+                focus_section: target_section,
+                current_summary: resume.tailored_summary || "",
+                current_experience: resume.tailored_experience || [],
+                current_skills: resume.highlighted_skills || [],
+              })
             }
-            if (Array.isArray(suggested_skills) && suggested_skills.length > 0) {
-              const existing = new Set((next.highlighted_skills || []).map((s) => s.toLowerCase()));
-              const added = suggested_skills.filter((s) => s && !existing.has(s.toLowerCase()));
-              if (added.length > 0) {
-                next.highlighted_skills = [...(next.highlighted_skills || []), ...added];
-                const cats = Array.isArray(next.skill_categories) ? [...next.skill_categories] : [];
-                if (cats.length > 0) {
-                  cats[0] = { ...cats[0], skills: [...(cats[0].skills || []), ...added] };
-                  next.skill_categories = cats;
+            onAcceptDraft={async ({ draft_summary, suggested_experience, suggested_skills }) => {
+              const next = { ...resume };
+              if (draft_summary) next.tailored_summary = draft_summary;
+              if (Array.isArray(suggested_experience) && suggested_experience.length > 0) {
+                next.tailored_experience = suggested_experience;
+              }
+              if (Array.isArray(suggested_skills) && suggested_skills.length > 0) {
+                const existing = new Set((next.highlighted_skills || []).map((s) => s.toLowerCase()));
+                const added = suggested_skills.filter((s) => s && !existing.has(s.toLowerCase()));
+                if (added.length > 0) {
+                  next.highlighted_skills = [...(next.highlighted_skills || []), ...added];
+                  const cats = Array.isArray(next.skill_categories) ? [...next.skill_categories] : [];
+                  if (cats.length > 0) {
+                    const existingItems = Array.isArray(cats[0].items) ? cats[0].items : [];
+                    cats[0] = { ...cats[0], items: [...existingItems, ...added] };
+                    next.skill_categories = cats;
+                  }
                 }
               }
-            }
-            setResume(next);
-            setIsDirty(true);
-            setStatusMessage("Applied Co-Pilot update to draft — click Save & Re-Score to persist.");
-          }}
-        />
+              setIsSaving(true);
+              try {
+                const updated = await updateTailoredResume(resume.id, {
+                  tailored_summary: next.tailored_summary,
+                  tailored_experience: next.tailored_experience,
+                  highlighted_skills: next.highlighted_skills,
+                  skill_categories: next.skill_categories,
+                  match_strategy_notes: next.match_strategy_notes,
+                });
+                setResume(updated);
+                setIsDirty(false);
+                if (onResumeUpdated) onResumeUpdated();
+                setStatusMessage(`Applied & saved! Live ATS score: ${updated.tailored_match_score}%.`);
+              } catch (err) {
+                setResume(next);
+                setIsDirty(true);
+                setStatusMessage(err.message || "Applied locally — click Save & Re-Score to persist.");
+              } finally {
+                setIsSaving(false);
+              }
+            }}
+          />
+        </div>
       )}
 
       {/* Main 12-col Editor Grid */}
@@ -297,19 +360,6 @@ export default function ResumeBuilderPanel({ job }) {
                 Tailored Executive Summary
               </label>
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setCopilotPrompt({
-                      target: "summary",
-                      text: "Rewrite this executive summary keeping my actual current designation instead of copying the JD's title, while staying aligned to this role's scope.",
-                    })
-                  }
-                  className="text-xs flex items-center space-x-1 text-[#C25E38] hover:text-[#B34B22] bg-[#FDF4EF] hover:bg-[#F7E5DA] border border-[#F2D7C9] px-2.5 py-1 rounded-md font-medium"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>Keep My Title</span>
-                </button>
                 <button
                   type="button"
                   onClick={() => handleCopy(resume.tailored_summary, "summary")}
@@ -348,6 +398,69 @@ export default function ResumeBuilderPanel({ job }) {
               handleCopy(all, "all_bullets");
             }}
           />
+
+          {/* Master Resume Projects & Portfolio Links (auto-included in DOCX & PDF export) */}
+          <div className="bg-white border border-stone-200 rounded-2xl p-5 space-y-3 shadow-xs">
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-xs font-bold uppercase tracking-wider text-stone-700 flex items-center gap-1.5">
+                <FolderGit2 className="w-3.5 h-3.5 text-[#2C6E49]" />
+                <span>Selected Projects &amp; Portfolio Links</span>
+              </h4>
+              <span className="text-[11px] text-stone-400">Included in DOCX &amp; PDF exports</span>
+            </div>
+
+            {Array.isArray(resume.profile_links) && resume.profile_links.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {resume.profile_links.map((link, idx) => (
+                  <a
+                    key={idx}
+                    href={link.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-[#2C6E49] bg-[#EFF6F1] border border-[#D4E8DC] px-2.5 py-1 rounded-lg hover:bg-[#D4E8DC]/60 transition-colors"
+                  >
+                    <span>{link.label || link.url}</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                ))}
+              </div>
+            )}
+
+            {Array.isArray(resume.projects) && resume.projects.length > 0 ? (
+              <div className="space-y-3">
+                {resume.projects.map((proj, idx) => (
+                  <div key={idx} className="bg-[#FAF8F5] border border-stone-200 rounded-xl p-3.5 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-bold text-stone-900">{proj.name || proj.title}</span>
+                      {(proj.url || proj.link) && (
+                        <a
+                          href={proj.url || proj.link}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-xs text-[#C25E38] hover:underline inline-flex items-center gap-1"
+                        >
+                          <span>Repo / Demo</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                    </div>
+                    {proj.description && <p className="text-xs text-stone-700">{proj.description}</p>}
+                    {Array.isArray(proj.bullets) && proj.bullets.length > 0 && (
+                      <ul className="list-disc pl-4 space-y-1 text-xs text-stone-700">
+                        {proj.bullets.map((b, bIdx) => (
+                          <li key={bIdx}>{b}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-stone-500 bg-[#FAF8F5] border border-dashed border-stone-300 rounded-xl p-3">
+                No projects listed in your Master Resume yet. Add hands-on builds (e.g., AI/agent projects with GitHub links) in the <strong>Master Resume</strong> tab to automatically back up hands-on IC skills here and in exports.
+              </p>
+            )}
+          </div>
         </div>
 
         <div className="lg:col-span-4">
