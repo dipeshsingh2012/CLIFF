@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 
-const VALID_TABS = new Set(["pipeline", "studio", "resume", "profile", "browser"]);
-const VALID_STUDIO_SUBTABS = new Set(["resume", "cover_letter", "roadmap"]);
+const VALID_TABS = new Set(["pipeline", "jobs", "studio", "resume", "profile", "browser"]);
+const VALID_STUDIO_SUBTABS = new Set(["keywords", "resume", "cover_letter", "roadmap"]);
 
 export function parseRoute(pathname = window.location.pathname, search = window.location.search) {
   const params = new URLSearchParams(search || "");
@@ -16,8 +16,18 @@ export function parseRoute(pathname = window.location.pathname, search = window.
     }
   }
 
+  let jobDetailId = null;
   let studioJobId = null;
   let studioSubTab = "resume";
+
+  if (tab === "jobs") {
+    const rawId = segments[1] ? Number(segments[1]) : null;
+    if (Number.isInteger(rawId) && rawId > 0) {
+      jobDetailId = rawId;
+    } else {
+      tab = "pipeline";
+    }
+  }
 
   if (tab === "studio") {
     const rawId = segments[1] ? Number(segments[1]) : null;
@@ -32,13 +42,21 @@ export function parseRoute(pathname = window.location.pathname, search = window.
     }
   }
 
-  return { tab, studioJobId, studioSubTab, params };
+  return { tab, jobDetailId, studioJobId, studioSubTab, params };
 }
 
-export function buildUrl({ tab = "pipeline", studioJobId = null, studioSubTab = "resume", params = null }) {
+export function buildUrl({
+  tab = "pipeline",
+  jobDetailId = null,
+  studioJobId = null,
+  studioSubTab = "resume",
+  params = null,
+}) {
   const safeTab = VALID_TABS.has(tab) ? tab : "pipeline";
   let path = `/${safeTab}`;
-  if (safeTab === "studio") {
+  if (safeTab === "jobs") {
+    path = jobDetailId ? `/jobs/${jobDetailId}` : "/pipeline";
+  } else if (safeTab === "studio") {
     const safeSub = VALID_STUDIO_SUBTABS.has(studioSubTab) ? studioSubTab : "resume";
     path = studioJobId ? `/studio/${studioJobId}/${safeSub}` : `/studio/${safeSub}`;
   }
@@ -73,10 +91,11 @@ export function useAppRoute() {
     return () => window.removeEventListener("popstate", handlePopState);
   }, []);
 
-  const navigate = useCallback(({ tab, studioJobId, studioSubTab, params, replace = false }) => {
+  const navigate = useCallback(({ tab, jobDetailId, studioJobId, studioSubTab, params, replace = false }) => {
     const current = parseRoute(window.location.pathname, window.location.search);
     const nextUrl = buildUrl({
       tab: tab ?? current.tab,
+      jobDetailId: jobDetailId !== undefined ? jobDetailId : current.jobDetailId,
       studioJobId: studioJobId !== undefined ? studioJobId : current.studioJobId,
       studioSubTab: studioSubTab ?? current.studioSubTab,
       params: params !== undefined ? params : null,
@@ -104,6 +123,7 @@ export function useAppRoute() {
     }
     const nextUrl = buildUrl({
       tab: current.tab,
+      jobDetailId: current.jobDetailId,
       studioJobId: current.studioJobId,
       studioSubTab: current.studioSubTab,
       params: nextParams,

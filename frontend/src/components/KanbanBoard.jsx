@@ -243,10 +243,28 @@ export default function KanbanBoard({
                             title={`Computed match score: ${job.match_score}%`}
                           >
                             <Sparkles className="w-3 h-3" />
-                            <span>{job.match_score}%</span>
+                            <span>
+                              {job.tailored_status
+                                ? `${job.tailored_status.tailored_match_score}%`
+                                : `${job.match_score}%`}
+                            </span>
                           </div>
                         </div>
                       </div>
+
+                      {job.tailored_status && (
+                        <div className="flex items-center gap-1.5 mb-1.5">
+                          <span
+                            title={`Tailored v${job.tailored_status.version}: ${job.tailored_status.tailored_match_score}% ATS (vs ${job.match_score}% Master baseline)`}
+                            className="text-[10px] font-semibold bg-[#EFF6F1] text-[#2C6E49] border border-[#D4E8DC] px-1.5 py-0.5 rounded"
+                          >
+                            Tailored v{job.tailored_status.version}
+                          </span>
+                          <span className="text-[10px] text-stone-400">
+                            {job.tailored_status.missing_keywords?.length ?? 0} gaps left
+                          </span>
+                        </div>
+                      )}
 
                       {/* Job Title */}
                       <h4 
@@ -299,23 +317,29 @@ export default function KanbanBoard({
                       </div>
 
                       {/* Skills Preview */}
-                      {job.intelligence?.matched_skills && job.intelligence.matched_skills.length > 0 && (
-                        <div className="flex flex-wrap gap-1 mb-3">
-                          {job.intelligence.matched_skills.slice(0, 3).map((skill, idx) => (
-                            <span 
-                              key={idx}
-                              className="text-[10px] bg-stone-100 text-stone-700 border border-stone-200 px-1.5 py-0.5 rounded"
-                            >
-                              {skill}
-                            </span>
-                          ))}
-                          {job.intelligence.matched_skills.length > 3 && (
-                            <span className="text-[10px] text-stone-400 self-center">
-                              +{job.intelligence.matched_skills.length - 3}
-                            </span>
-                          )}
-                        </div>
-                      )}
+                      {(() => {
+                        const previewSkills =
+                          job.tailored_status?.matched_keywords?.length > 0
+                            ? job.tailored_status.matched_keywords
+                            : job.intelligence?.matched_skills || [];
+                        return previewSkills.length > 0 ? (
+                          <div className="flex flex-wrap gap-1 mb-3">
+                            {previewSkills.slice(0, 3).map((skill, idx) => (
+                              <span
+                                key={idx}
+                                className="text-[10px] bg-stone-100 text-stone-700 border border-stone-200 px-1.5 py-0.5 rounded"
+                              >
+                                {skill}
+                              </span>
+                            ))}
+                            {previewSkills.length > 3 && (
+                              <span className="text-[10px] text-stone-400 self-center">
+                                +{previewSkills.length - 3}
+                              </span>
+                            )}
+                          </div>
+                        ) : null;
+                      })()}
 
                       {/* Action Bar */}
                       <div className="pt-2 border-t border-stone-100 flex items-center justify-between gap-1 text-xs">

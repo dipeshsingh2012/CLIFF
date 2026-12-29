@@ -1,5 +1,6 @@
-import React from "react";
+import React, { useEffect } from "react";
 import InAppBrowser from "./InAppBrowser";
+import { useBodyScrollLock } from "../hooks/useBodyScrollLock";
 
 export default function AddJobModal({ 
   isOpen, 
@@ -8,6 +9,17 @@ export default function AddJobModal({
   onOpenStudio = null, 
   jobs = [] 
 }) {
+  useBodyScrollLock(isOpen);
+
+  useEffect(() => {
+    if (!isOpen || !onClose) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   return (

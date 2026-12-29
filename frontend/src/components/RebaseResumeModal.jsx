@@ -1,12 +1,15 @@
 import React, { useState, useEffect } from "react";
 import { Upload, X, CheckCircle2, RefreshCw, Sparkles, AlertCircle } from "lucide-react";
 import { rebaseMasterResumeFromFile } from "../api";
+import { useBodyScrollLock } from "../hooks/useBodyScrollLock";
 
 export default function RebaseResumeModal({ isOpen, onClose, onRebased }) {
   const [selectedFile, setSelectedFile] = useState(null);
   const [isUploading, setIsUploading] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [summary, setSummary] = useState(null);
+
+  useBodyScrollLock(isOpen);
 
   useEffect(() => {
     if (!isOpen) return;

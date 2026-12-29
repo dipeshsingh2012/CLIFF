@@ -23,51 +23,9 @@ import {
   X
 } from "lucide-react";
 import { ingestJobFromUrl, createJob } from "../api";
+import { preprocessJobMarkdown } from "../utils/jobDescriptionFormatter";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-
-/**
- * Preprocesses job descriptions into clean GitHub-Flavored Markdown.
- * Normalizes pseudo-headings (e.g. `**Role Description:**`, `**Qualifications**`),
- * separating inline bold titles into clean sections, and standardizing bullet points.
- */
-export function preprocessJobMarkdown(text) {
-  if (!text) return "";
-  const clean = text
-    .replace(/\r\n/g, "\n")
-    .replace(/\r/g, "\n")
-    .replace(/\n[ \t]+\n/g, "\n\n");
-
-  const lines = clean.split("\n");
-  const processed = lines.map((line) => {
-    const trimmed = line.trim();
-
-    // Standalone bold line like `**Role Description:**` or `**Qualifications**`
-    const standaloneBold = trimmed.match(/^\*\*([^*]+)\*\*:?$/);
-    if (standaloneBold) {
-      const content = standaloneBold[1].trim();
-      if (content.length > 50 || content.includes(".")) {
-        return `> **${content}**`;
-      }
-      return `### ${content}`;
-    }
-
-    // Bold title at start of a paragraph like `**Company Description** Srotas Health...`
-    const inlineHeaderBold = trimmed.match(/^\*\*([A-Za-z0-9\s&/-]{3,40})\*\*:?\s+([A-Z].+)$/);
-    if (inlineHeaderBold) {
-      return `### ${inlineHeaderBold[1].trim()}\n\n${inlineHeaderBold[2].trim()}`;
-    }
-
-    // Convert bullet character `•` to standard markdown `- `
-    if (/^\s*•\s+/.test(line)) {
-      return line.replace(/^\s*•\s+/, "- ");
-    }
-
-    return trimmed;
-  });
-
-  return processed.join("\n").replace(/\n{3,}/g, "\n\n");
-}
 
 export default function InAppBrowser({ 
   initialUrl = "", 

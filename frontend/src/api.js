@@ -68,6 +68,69 @@ export async function getJobDetail(jobId) {
   }
 }
 
+const _inFlightGapScans = new Map();
+
+export function getCachedGapOpportunities(jobId) {
+  if (!jobId) return null;
+  try {
+    const raw = window.sessionStorage.getItem(`cliff.gapScanCache.${jobId}`);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function prefetchJobGapOpportunities(jobId, { force = false } = {}) {
+  if (!jobId) return Promise.resolve(null);
+  if (!force) {
+    const cached = getCachedGapOpportunities(jobId);
+    if (cached) return Promise.resolve(cached);
+    if (_inFlightGapScans.has(jobId)) return _inFlightGapScans.get(jobId);
+  }
+  const promise = analyzeJobGapOpportunities(jobId)
+    .then((data) => {
+      try {
+        window.sessionStorage.setItem(`cliff.gapScanCache.${jobId}`, JSON.stringify(data));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return data;
+    })
+    .finally(() => {
+      _inFlightGapScans.delete(jobId);
+    });
+  _inFlightGapScans.set(jobId, promise);
+  return promise;
+}
+
+export async function analyzeJobGapOpportunities(jobId, skills = null) {
+  const start = performance.now();
+  logApi("REQUEST", `POST /jobs/${jobId}/gap-opportunities`);
+  try {
+    const body = Array.isArray(skills) ? { skills } : {};
+    const res = await fetch(`${API_BASE}/jobs/${jobId}/gap-opportunities`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(formatApiErrorDetail(err, `HTTP ${res.status}: Failed to analyze gap opportunities`));
+    }
+    const data = await res.json();
+    const elapsed = (performance.now() - start).toFixed(1);
+    logApi(
+      "RESPONSE",
+      `POST /jobs/${jobId}/gap-opportunities -> ${data.opportunities?.length || 0} opportunities, ${data.genuine_gaps?.length || 0} genuine gaps (${elapsed}ms)`
+    );
+    return data;
+  } catch (err) {
+    const elapsed = (performance.now() - start).toFixed(1);
+    console.error(`[CLIFF API] POST /jobs/${jobId}/gap-opportunities error (${elapsed}ms):`, err);
+    throw err;
+  }
+}
+
 export async function createJob(jobData) {
   const start = performance.now();
   logApi("REQUEST", `POST /jobs ('${jobData.title}' @ '${jobData.company}')`, jobData);

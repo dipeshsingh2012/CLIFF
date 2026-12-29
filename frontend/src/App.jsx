@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback } from "react";
 import Navbar from "./components/Navbar";
 import KanbanBoard from "./components/KanbanBoard";
-import JobDetailModal from "./components/JobDetailModal";
+import JobDetailPage from "./components/JobDetailPage";
 import StudioView from "./components/StudioView";
 import MasterResumeBuilder from "./components/MasterResumeBuilder";
 import AddJobModal from "./components/AddJobModal";
@@ -20,11 +20,11 @@ export default function App() {
   const studioSubTab = route.studioSubTab;
   const studioJobId = route.studioJobId ?? (jobs[0]?.id ?? null);
 
-  const rawModalJobId = Number(route.params.get("job"));
-  const activeJobModal = Number.isInteger(rawModalJobId) && rawModalJobId > 0
-    ? jobs.find((j) => j.id === rawModalJobId) || null
+  const rawLegacyJobId = Number(route.params.get("job"));
+  const jobViewTab = route.params.get("view") === "browser" ? "browser" : "intel";
+  const activeJobDetail = currentTab === "jobs" && route.jobDetailId
+    ? jobs.find((j) => j.id === route.jobDetailId) || null
     : null;
-  const jobModalView = route.params.get("view") === "browser" ? "browser" : "intel";
   const isAddModalOpen = route.params.get("add") === "1";
 
   const checkBackendHealth = useCallback(async () => {
@@ -56,6 +56,18 @@ export default function App() {
     };
   }, [fetchJobs, checkBackendHealth]);
 
+  // Redirect legacy /pipeline?job=18&view=intel links to full-page /jobs/18?view=intel
+  useEffect(() => {
+    if (currentTab === "pipeline" && Number.isInteger(rawLegacyJobId) && rawLegacyJobId > 0) {
+      navigate({
+        tab: "jobs",
+        jobDetailId: rawLegacyJobId,
+        params: { view: jobViewTab },
+        replace: true,
+      });
+    }
+  }, [currentTab, rawLegacyJobId, jobViewTab, navigate]);
+
   // Keep /studio URL canonical with the resolved job ID once jobs load
   useEffect(() => {
     if (currentTab === "studio" && !route.studioJobId && jobs.length > 0) {
@@ -82,8 +94,8 @@ export default function App() {
     if (!window.confirm("Are you sure you want to remove this job from CLIFF?")) return;
     try {
       await deleteJob(jobId);
-      if (activeJobModal && activeJobModal.id === jobId) {
-        updateParams({ job: null, view: null }, { replace: true });
+      if (currentTab === "jobs" && route.jobDetailId === jobId) {
+        navigate({ tab: "pipeline", jobDetailId: null, params: null, replace: true });
       }
       await fetchJobs(false);
     } catch (err) {
@@ -94,15 +106,25 @@ export default function App() {
   const handleSelectTab = (tab) => {
     navigate({
       tab,
+      jobDetailId: null,
       studioJobId: tab === "studio" ? (studioJobId || jobs[0]?.id || null) : null,
       studioSubTab: "resume",
       params: null,
     });
   };
 
+  const handleOpenJobPage = (job, view = "intel") => {
+    navigate({
+      tab: "jobs",
+      jobDetailId: job.id,
+      params: { view },
+    });
+  };
+
   const handleOpenStudio = (job, subTab = "resume") => {
     navigate({
       tab: "studio",
+      jobDetailId: null,
       studioJobId: job.id,
       studioSubTab: subTab,
       params: null,
@@ -163,13 +185,45 @@ export default function App() {
                 minScore={Number(route.params.get("minScore")) || 0}
                 modeFilter={route.params.get("mode") || "ALL"}
                 onChangeFilters={(patch) => updateParams(patch, { replace: true })}
-                onSelectJob={(job) => updateParams({ job: job.id, view: "intel" }, { replace: false })}
+                onSelectJob={(job) => handleOpenJobPage(job, "intel")}
                 onUpdateStatus={handleUpdateStatus}
                 onDeleteJob={handleDeleteJob}
                 onOpenStudio={(job) => handleOpenStudio(job)}
               />
             )}
           </div>
+        )}
+
+        {currentTab === "jobs" && (
+          isLoadingJobs ? (
+            <div className="h-64 flex items-center justify-center text-xs text-stone-500">
+              Loading job details...
+            </div>
+          ) : activeJobDetail ? (
+            <JobDetailPage
+              key={activeJobDetail.id}
+              job={activeJobDetail}
+              viewTab={jobViewTab}
+              onChangeViewTab={(nextView) => updateParams({ view: nextView }, { replace: true })}
+              onBack={() => navigate({ tab: "pipeline", jobDetailId: null, params: null })}
+              onUpdateStatus={handleUpdateStatus}
+              onOpenStudio={(job) => handleOpenStudio(job, "keywords")}
+              onOpenRoadmap={handleOpenRoadmap}
+              onDeleteJob={handleDeleteJob}
+            />
+          ) : (
+            <div className="bg-white border border-stone-200 rounded-2xl p-10 text-center max-w-lg mx-auto space-y-3 shadow-xs">
+              <h2 className="text-base font-bold text-stone-900">Job #{route.jobDetailId} not found</h2>
+              <p className="text-xs text-stone-500">This job may have been deleted from your pipeline.</p>
+              <button
+                type="button"
+                onClick={() => navigate({ tab: "pipeline", jobDetailId: null, params: null })}
+                className="text-xs font-semibold px-4 py-2 rounded-lg bg-stone-900 text-white hover:bg-stone-800"
+              >
+                Back to Pipeline
+              </button>
+            </div>
+          )
         )}
 
         {currentTab === "studio" && (
@@ -233,21 +287,6 @@ export default function App() {
           <span className="text-[11px] text-stone-400">FastAPI • React • Manifest V3 Extension</span>
         </div>
       </footer>
-
-      {/* Job Detail Side-by-side Modal */}
-      {activeJobModal && (
-        <JobDetailModal
-          key={activeJobModal.id}
-          job={activeJobModal}
-          viewTab={jobModalView}
-          onChangeViewTab={(nextView) => updateParams({ view: nextView }, { replace: true })}
-          onClose={() => updateParams({ job: null, view: null }, { replace: false })}
-          onUpdateStatus={handleUpdateStatus}
-          onOpenStudio={handleOpenStudio}
-          onOpenRoadmap={handleOpenRoadmap}
-          onDeleteJob={handleDeleteJob}
-        />
-      )}
 
       {/* Add Job Modal - Unified Ingestion & AI Reader */}
       <AddJobModal
