@@ -17,7 +17,9 @@ import MasterCredentialsSection from "./MasterCredentialsSection";
 import MasterResumePreview from "./MasterResumePreview";
 import RebaseResumeModal from "./RebaseResumeModal";
 import AtsAutofillPanel from "./AtsAutofillPanel";
-import { applyLintIssueFix, flattenSkillCategories } from "../types/resume";
+import { applyLintIssueFix, ensureSkillCategories, flattenSkillCategories } from "../types/resume";
+import { assimilateExperienceDraft } from "../utils/masterResumeMerge";
+import { toggleKeywordInCategories } from "../utils/tailoredResumeActions";
 
 const DRAFT_STORAGE_KEY = "cliff.masterResumeDraft.v1";
 
@@ -86,6 +88,7 @@ export default function MasterResumeBuilder({
   const [isSyncing, setIsSyncing] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
   const [isPolishingSummary, setIsPolishingSummary] = useState(false);
+  const [polishFeedback, setPolishFeedback] = useState(null);
   const [isReviewing, setIsReviewing] = useState(false);
   const [reviewResult, setReviewResult] = useState(null);
   const [appliedReviewIds, setAppliedReviewIds] = useState([]);
@@ -223,16 +226,25 @@ export default function MasterResumeBuilder({
   const handlePolishSummary = async () => {
     if (!draft?.summary?.trim()) return;
     setIsPolishingSummary(true);
+    setPolishFeedback(null);
     try {
       const res = await refineMasterBullet({
         bullet: draft.summary,
         instruction: "polish_summary",
         skills: draft.skills || [],
       });
-      updateField("summary", res.refined_bullet);
-      setStatusMsg(res.rationale || "Summary polished.");
+      if (res?.refined_bullet) {
+        updateField("summary", res.refined_bullet);
+      }
+      const modelTag = res?.model_name ? ` (${res.model_name})` : "";
+      const isFallback = res?.model_name === "heuristic";
+      const msg = `${res?.rationale || "Summary polished."}${modelTag}`;
+      setPolishFeedback({ text: msg, isError: isFallback });
+      setStatusMsg(msg);
     } catch (err) {
-      setStatusMsg(err.message || "Failed to polish summary.");
+      const msg = err.message || "Failed to polish summary.";
+      setPolishFeedback({ text: msg, isError: true });
+      setStatusMsg(msg);
     } finally {
       setIsPolishingSummary(false);
     }
@@ -270,25 +282,50 @@ export default function MasterResumeBuilder({
   };
 
   const handleAcceptIntakeDraft = (preview) => {
+    let feedbackMsg = "Merged AI draft into your master resume — click Save Master Resume to persist.";
     setDraft((prev) => {
       const next = (() => {
         const mergedSkills = mergeUniqueSkills(prev.skills, preview.suggested_skills);
-        if (preview.target_section === "summary") {
-          return { ...prev, summary: preview.draft_summary || prev.summary, skills: mergedSkills };
+        let nextCategories = prev.skill_categories;
+        if (Array.isArray(preview.suggested_skills) && preview.suggested_skills.length > 0) {
+          const existingSet = new Set((prev.skills || []).map((s) => String(s || "").trim().toLowerCase()));
+          const brandNewSkills = preview.suggested_skills.filter(
+            (s) => s && !existingSet.has(String(s).trim().toLowerCase())
+          );
+          if (brandNewSkills.length > 0) {
+            nextCategories = ensureSkillCategories(prev.skill_categories, prev.skills);
+            for (const sk of brandNewSkills) {
+              nextCategories = toggleKeywordInCategories(nextCategories, sk);
+            }
+          }
+        }
+        const finalSkills = Array.isArray(nextCategories) && nextCategories.length > 0
+          ? flattenSkillCategories(nextCategories)
+          : mergedSkills;
+
+        if (preview.target_section === "summary" || (preview.draft_summary && !preview.draft_block)) {
+          feedbackMsg = "Updated executive summary — click Save Master Resume to persist.";
+          return { ...prev, summary: preview.draft_summary || prev.summary, skills: finalSkills, skill_categories: nextCategories };
         }
         if (preview.target_section === "project" && preview.draft_block) {
-          return { ...prev, projects: [preview.draft_block, ...(prev.projects || [])], skills: mergedSkills };
+          return { ...prev, projects: [preview.draft_block, ...(prev.projects || [])], skills: finalSkills, skill_categories: nextCategories };
         }
         if (preview.draft_block) {
-          return { ...prev, experience_blocks: [preview.draft_block, ...(prev.experience_blocks || [])], skills: mergedSkills };
+          const assimilated = assimilateExperienceDraft(prev.experience_blocks, preview.draft_block);
+          if (assimilated.mode === "assimilated") {
+            feedbackMsg = `Assimilated ${assimilated.addedBulletsCount} new bullet(s) into ${assimilated.matchedCompany} — click Save Master Resume to persist.`;
+          } else if (assimilated.mode === "added") {
+            feedbackMsg = `Added new role${assimilated.matchedCompany ? ` (${assimilated.matchedCompany})` : ""} — click Save Master Resume to persist.`;
+          }
+          return { ...prev, experience_blocks: assimilated.blocks, skills: finalSkills, skill_categories: nextCategories };
         }
-        return { ...prev, skills: mergedSkills };
+        return { ...prev, skills: finalSkills, skill_categories: nextCategories };
       })();
       saveLocalDraft(next);
       return next;
     });
     setIsDirty(true);
-    setStatusMsg("Merged AI draft into your master resume — click Save Master Resume to persist.");
+    setStatusMsg(feedbackMsg);
   };
 
   const handleReviewResume = async () => {
@@ -584,12 +621,14 @@ export default function MasterResumeBuilder({
           <MasterAiCoachPanel
             onCoachTurn={coachMasterResumeChat}
             onAcceptDraft={handleAcceptIntakeDraft}
+            existingExperience={draft.experience_blocks || []}
           />
           <MasterHeaderSummary
             draft={draft}
             onChangeField={updateField}
             onPolishSummary={handlePolishSummary}
             isPolishingSummary={isPolishingSummary}
+            polishFeedback={polishFeedback}
           />
           <MasterExperienceSection
             blocks={draft.experience_blocks || []}

@@ -7,29 +7,43 @@ export default function CoachDraftPreview({
   suggestedExperience = [],
   suggestedSkills = [],
   acceptLabel = "Merge into Master",
+  matchedRoleLabel = "",
   onAccept,
 }) {
   const hasSummary = Boolean(draftSummary);
-  const hasBlock = Boolean(liveDraft);
+  const hasBlock = Boolean(
+    liveDraft && (liveDraft.role || liveDraft.name || (liveDraft.bullets || []).length > 0)
+  );
   const hasExperience = Array.isArray(suggestedExperience) && suggestedExperience.length > 0;
   const hasSkills = suggestedSkills.length > 0;
   if (!hasSummary && !hasBlock && !hasExperience && !hasSkills) return null;
 
+  const resolvedAcceptLabel = matchedRoleLabel
+    ? `Assimilate into ${matchedRoleLabel}`
+    : acceptLabel;
+
   return (
     <div className="bg-white border border-[#C3D9CB] rounded-xl p-3.5 space-y-2.5">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] font-bold uppercase tracking-wider text-[#2C6E49] flex items-center gap-1">
-          <Sparkles className="w-3.5 h-3.5" />
-          Suggested Draft Update
-          {hasExperience ? ` (${suggestedExperience.length} roles)` : ""}
-        </span>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-bold uppercase tracking-wider text-[#2C6E49] flex items-center gap-1">
+            <Sparkles className="w-3.5 h-3.5" />
+            Suggested Draft Update
+            {hasExperience ? ` (${suggestedExperience.length} roles)` : ""}
+          </span>
+          {matchedRoleLabel && (
+            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-[#F0F5F2] text-[#2C6E49] border border-[#C3D9CB]">
+              Appends to existing role — won&apos;t overwrite
+            </span>
+          )}
+        </div>
         <button
           type="button"
           onClick={onAccept}
           className="inline-flex items-center gap-1 text-[11px] font-bold px-3 py-1 rounded-lg bg-[#2C6E49] text-white hover:bg-[#23583a]"
         >
           <Check className="w-3.5 h-3.5" />
-          <span>{acceptLabel}</span>
+          <span>{resolvedAcceptLabel}</span>
         </button>
       </div>
       {hasSummary && (

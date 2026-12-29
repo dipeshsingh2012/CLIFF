@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Sparkles, ArrowRight, RefreshCw, CheckCircle2 } from "lucide-react";
+import { Sparkles, ArrowRight, RefreshCw, CheckCircle2, AlertCircle } from "lucide-react";
 import {
   tailorResume,
   getTailoredResume,
@@ -51,6 +51,7 @@ export default function KeywordInsertionPanel({
   const [statusMessage, setStatusMessage] = useState("");
   const [copilotPrompt, setCopilotPrompt] = useState(null);
   const [inProgressSkills, setInProgressSkills] = useState([]);
+  const [hasUnsavedCopilotDraft, setHasUnsavedCopilotDraft] = useState(false);
 
   const missingSkills = job?.intelligence?.missing_skills || [];
 
@@ -152,13 +153,12 @@ export default function KeywordInsertionPanel({
       const existing = new Set((next.highlighted_skills || []).map((s) => s.toLowerCase()));
       const added = suggested_skills.filter((s) => s && !existing.has(s.toLowerCase()));
       if (added.length > 0) {
-        next.highlighted_skills = [...(next.highlighted_skills || []), ...added];
-        const cats = Array.isArray(next.skill_categories) ? [...next.skill_categories] : [];
-        if (cats.length > 0) {
-          const existingItems = Array.isArray(cats[0].items) ? cats[0].items : [];
-          cats[0] = { ...cats[0], items: [...existingItems, ...added] };
-          next.skill_categories = cats;
+        let nextCats = ensureSkillCategories(next.skill_categories, next.highlighted_skills);
+        for (const sk of added) {
+          nextCats = toggleKeywordInCategories(nextCats, sk);
         }
+        next.skill_categories = nextCats;
+        next.highlighted_skills = flattenSkillCategories(nextCats);
       }
     }
     setIsSaving(true);
@@ -172,6 +172,7 @@ export default function KeywordInsertionPanel({
       });
       setResume(updated);
       setInProgressSkills([]);
+      setHasUnsavedCopilotDraft(false);
       if (onResumeUpdated) onResumeUpdated();
       setStatusMessage(`Saved to tailored resume! Live ATS score: ${updated.tailored_match_score}%.`);
     } catch (err) {
@@ -214,14 +215,43 @@ export default function KeywordInsertionPanel({
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={onOpenResume}
-          className="inline-flex items-center gap-1.5 text-xs font-semibold px-3.5 py-1.5 rounded-xl bg-[#C25E38] hover:bg-[#B34B22] text-white transition-colors"
-        >
-          <span>View &amp; Edit Tailored Resume</span>
-          <ArrowRight className="w-3.5 h-3.5" />
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {hasUnsavedCopilotDraft && (
+            <button
+              type="button"
+              onClick={() => {
+                document
+                  .getElementById("copilot-draft-preview")
+                  ?.scrollIntoView({ behavior: "smooth", block: "center" });
+              }}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 transition-colors"
+            >
+              <AlertCircle className="w-3.5 h-3.5" />
+              <span>Unsaved Co-Pilot Draft — Review &amp; Save</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              if (hasUnsavedCopilotDraft) {
+                const leave = window.confirm(
+                  "You have an unsaved Co-Pilot keyword draft below. Leave without saving it to your tailored resume?"
+                );
+                if (!leave) {
+                  document
+                    .getElementById("copilot-draft-preview")
+                    ?.scrollIntoView({ behavior: "smooth", block: "center" });
+                  return;
+                }
+              }
+              onOpenResume();
+            }}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold px-3.5 py-1.5 rounded-xl bg-[#C25E38] hover:bg-[#B34B22] text-white transition-colors"
+          >
+            <span>View &amp; Edit Tailored Resume</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
 
       {isGenerating && (
@@ -257,6 +287,7 @@ export default function KeywordInsertionPanel({
           replyPlaceholder="Reply with details or request another revision..."
           externalPrompt={copilotPrompt}
           onConsumeExternalPrompt={() => setCopilotPrompt(null)}
+          onPendingDraftChange={setHasUnsavedCopilotDraft}
           onCoachTurn={({ messages, target_section }) =>
             askResumeCopilot(resume.id, {
               messages,

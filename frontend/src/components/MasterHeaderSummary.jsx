@@ -17,6 +17,7 @@ export default function MasterHeaderSummary({
   onChangeField,
   onPolishSummary,
   isPolishingSummary = false,
+  polishFeedback = null,
 }) {
   return (
     <section className="bg-white border border-stone-200 rounded-2xl p-5 space-y-5 shadow-xs">
@@ -73,6 +74,15 @@ export default function MasterHeaderSummary({
           placeholder="2–3 crisp sentences summarizing your seniority, core technical domain, and measurable impact..."
           className="w-full bg-[#FAF8F5] border border-stone-300 rounded-xl p-3 text-xs text-stone-900 leading-relaxed focus:outline-none focus:border-[#C25E38] focus:bg-white resize-y"
         />
+        {polishFeedback && (
+          <p
+            className={`text-[11px] ${
+              polishFeedback.isError ? "text-rose-600 font-medium" : "text-[#2C6E49]"
+            }`}
+          >
+            {polishFeedback.text}
+          </p>
+        )}
       </div>
     </section>
   );

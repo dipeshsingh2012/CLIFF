@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef } from "react";
 import { Send, RefreshCw, RotateCcw, ChevronDown, ChevronUp, MessageSquare } from "lucide-react";
 import CoachDraftPreview from "./CoachDraftPreview";
+import CoachMessageBubble from "./CoachMessageBubble";
+import { findMatchingExperienceIndex } from "../utils/masterResumeMerge";
 
 const DEFAULT_TARGETS = [
   { id: "experience", label: "Work Experience" },
@@ -34,6 +36,8 @@ export default function MasterAiCoachPanel({
   replyPlaceholder = "Reply with metrics, dates, team size, or stack details...",
   externalPrompt = null,
   onConsumeExternalPrompt = null,
+  onPendingDraftChange = null,
+  existingExperience = [],
 }) {
   const initial = loadCoachSession(storageKey);
   const [isOpen, setIsOpen] = useState(defaultOpen);
@@ -48,6 +52,18 @@ export default function MasterAiCoachPanel({
   const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState("");
   const sectionRef = useRef(null);
+  const draftPreviewRef = useRef(null);
+
+  const hasPendingDraft = Boolean(
+    liveDraft ||
+    liveSummary ||
+    (Array.isArray(suggestedExperience) && suggestedExperience.length > 0) ||
+    (Array.isArray(suggestedSkills) && suggestedSkills.length > 0)
+  );
+
+  useEffect(() => {
+    if (onPendingDraftChange) onPendingDraftChange(hasPendingDraft);
+  }, [hasPendingDraft, onPendingDraftChange]);
 
   useEffect(() => {
     const saved = loadCoachSession(storageKey);
@@ -87,17 +103,16 @@ export default function MasterAiCoachPanel({
     }
   };
 
-  const sendPromptText = async (rawText, overrideTarget = targetSection) => {
-    const trimmed = String(rawText || "").trim();
-    if (trimmed.length < 2 || isSending) return;
-    const nextMessages = [...messages, { role: "user", content: trimmed }];
-    setMessages(nextMessages);
-    setInput("");
+  const runCoachRequest = async (historyMessages, overrideTarget = targetSection) => {
     setError("");
     setIsSending(true);
     try {
+      const apiMessages = historyMessages.map((m) => ({
+        role: m.role,
+        content: m.content,
+      }));
       const res = await onCoachTurn({
-        messages: nextMessages,
+        messages: apiMessages,
         target_section: overrideTarget,
         current_draft: liveDraft,
       });
@@ -106,7 +121,13 @@ export default function MasterAiCoachPanel({
       const nextExperience = Array.isArray(res.suggested_experience) ? res.suggested_experience : [];
       const nextSkills = res.suggested_skills || [];
       const nextQuestions = res.follow_up_questions || [];
-      const updatedMsgs = [...nextMessages, { role: "assistant", content: res.assistant_message }];
+      const assistantMsg = {
+        role: "assistant",
+        content: res.assistant_message,
+        created_at: new Date().toISOString(),
+        model_name: res.model_name || "",
+      };
+      const updatedMsgs = [...historyMessages, assistantMsg];
       setMessages(updatedMsgs);
       setLiveDraft(nextDraft);
       setLiveSummary(nextSummary);
@@ -122,11 +143,61 @@ export default function MasterAiCoachPanel({
         suggestedSkills: nextSkills,
         questions: nextQuestions,
       });
+      if (nextSummary || nextDraft || nextExperience.length > 0 || nextSkills.length > 0) {
+        window.setTimeout(() => {
+          draftPreviewRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+        }, 80);
+      }
     } catch (err) {
       setError(err.message || "Coach request failed.");
     } finally {
       setIsSending(false);
     }
+  };
+
+  const sendPromptText = async (rawText, overrideTarget = targetSection) => {
+    const trimmed = String(rawText || "").trim();
+    if (trimmed.length < 2 || isSending) return;
+    const nextMessages = [
+      ...messages,
+      { role: "user", content: trimmed, created_at: new Date().toISOString() },
+    ];
+    setMessages(nextMessages);
+    setInput("");
+    await runCoachRequest(nextMessages, overrideTarget);
+  };
+
+  const handleRetryAssistantMessage = async (assistantIdx) => {
+    if (isSending) return;
+    const prefix = messages.slice(0, assistantIdx);
+    if (!prefix.some((m) => m.role === "user")) return;
+    setMessages(prefix);
+    await runCoachRequest(prefix, targetSection);
+  };
+
+  const handleEditMessage = async (msgIdx, nextContent, isUserMsg) => {
+    if (isSending) return;
+    if (isUserMsg) {
+      const updatedPrefix = messages.slice(0, msgIdx + 1).map((m, i) =>
+        i === msgIdx ? { ...m, content: nextContent, created_at: new Date().toISOString() } : m
+      );
+      setMessages(updatedPrefix);
+      await runCoachRequest(updatedPrefix, targetSection);
+      return;
+    }
+    const updatedMsgs = messages.map((m, i) =>
+      i === msgIdx ? { ...m, content: nextContent } : m
+    );
+    setMessages(updatedMsgs);
+    persistSession({
+      targetSection,
+      messages: updatedMsgs,
+      liveDraft,
+      liveSummary,
+      suggestedExperience,
+      suggestedSkills,
+      questions,
+    });
   };
 
   useEffect(() => {
@@ -162,7 +233,25 @@ export default function MasterAiCoachPanel({
     setLiveSummary("");
     setSuggestedExperience([]);
     setSuggestedSkills([]);
+    persistSession({
+      targetSection,
+      messages,
+      liveDraft: null,
+      liveSummary: "",
+      suggestedExperience: [],
+      suggestedSkills: [],
+      questions,
+    });
   };
+
+  const matchedExpIdx =
+    targetSection === "experience" && liveDraft
+      ? findMatchingExperienceIndex(existingExperience, liveDraft)
+      : -1;
+  const matchedRoleLabel =
+    matchedExpIdx !== -1
+      ? String(existingExperience[matchedExpIdx]?.company || existingExperience[matchedExpIdx]?.role || "").trim()
+      : "";
 
   return (
     <section ref={sectionRef} className="bg-gradient-to-br from-[#FDF4EF] via-white to-white border border-[#F2D7C9] rounded-2xl p-5 space-y-3 shadow-xs">
@@ -207,13 +296,16 @@ export default function MasterAiCoachPanel({
           )}
 
           {messages.length > 0 && (
-            <div className="max-h-56 overflow-y-auto space-y-2 bg-white/80 border border-stone-200 rounded-xl p-3">
+            <div className="max-h-64 overflow-y-auto space-y-3 bg-white/80 border border-stone-200 rounded-xl p-3">
               {messages.map((m, idx) => (
-                <div key={idx} className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}>
-                  <div className={`max-w-[88%] rounded-xl px-3 py-2 text-xs leading-relaxed ${m.role === "user" ? "bg-[#C25E38] text-white" : "bg-[#FAF8F5] text-stone-800 border border-stone-200"}`}>
-                    {m.content}
-                  </div>
-                </div>
+                <CoachMessageBubble
+                  key={idx}
+                  message={m}
+                  index={idx}
+                  isSending={isSending}
+                  onRetry={handleRetryAssistantMessage}
+                  onEditMessage={handleEditMessage}
+                />
               ))}
               {isSending && (
                 <div className="text-[11px] text-[#C25E38] inline-flex items-center gap-1.5 px-2">
@@ -248,7 +340,9 @@ export default function MasterAiCoachPanel({
             </div>
           </form>
 
-          <CoachDraftPreview draftSummary={liveSummary} liveDraft={liveDraft} suggestedExperience={suggestedExperience} suggestedSkills={suggestedSkills} acceptLabel={acceptLabel} onAccept={handleMerge} />
+          <div ref={draftPreviewRef} id="copilot-draft-preview">
+            <CoachDraftPreview draftSummary={liveSummary} liveDraft={liveDraft} suggestedExperience={suggestedExperience} suggestedSkills={suggestedSkills} acceptLabel={acceptLabel} matchedRoleLabel={matchedRoleLabel} onAccept={handleMerge} />
+          </div>
         </div>
       )}
     </section>
