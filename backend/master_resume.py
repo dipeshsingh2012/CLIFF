@@ -157,6 +157,7 @@ def resolve_resume_sections(profile: UserProfile) -> Dict[str, Any]:
         raw_cats,
         fallback_flat_skills=list(profile.skills or []),
         max_categories=cat_cap,
+        max_total_skills=max(60, len(profile.skills or [])),
     )
     raw_links = base.get("links") if isinstance(base.get("links"), list) else []
     links: List[Dict[str, str]] = []
@@ -407,15 +408,14 @@ def _add_docx_heading(doc: Document, title: str, accent_rgb: RGBColor) -> None:
 
 
 def _add_docx_bullet(doc: Document, text: str) -> None:
-    """Adds a bulleted paragraph with an explicit visible '•' marker and clean hanging indent."""
-    bp = doc.add_paragraph()
-    bp.paragraph_format.left_indent = Inches(0.24)
-    bp.paragraph_format.first_line_indent = Inches(-0.14)
+    """Adds a native Word 'List Bullet' paragraph for reliable ATS/LinkedIn parsing."""
+    cleaned = str(text or "").strip().lstrip("•-* ")
+    if not cleaned:
+        return
+    bp = doc.add_paragraph(style="List Bullet")
+    bp.paragraph_format.space_before = Pt(0)
     bp.paragraph_format.space_after = Pt(2)
-    marker = bp.add_run("• ")
-    marker.bold = True
-    marker.font.size = Pt(9.5)
-    body = bp.add_run(str(text).strip().lstrip("•-* "))
+    body = bp.add_run(cleaned)
     body.font.size = Pt(9.5)
 
 

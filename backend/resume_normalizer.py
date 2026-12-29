@@ -30,6 +30,7 @@ SKILL_ALIASES: Dict[str, str] = {
     "server side rendering": "SSR",
     "node": "Node.js",
     "nodejs": "Node.js",
+    "node.js": "Node.js",
     "next": "Next.js",
     "nextjs": "Next.js",
     "vue": "Vue.js",
@@ -291,6 +292,46 @@ def _extract_skill_subtokens(skill: str) -> set[str]:
                     tokens.add(combined.lower())
                 tokens.add(f"{prefix_canon.lower()} {item.lower()}")
     return tokens
+
+
+_NON_PLURAL_SKILL_SUFFIXES = (
+    "ss", "js", "css", "aws", "k8s", "postgres", "redis",
+    "ios", "macos", "devops", "mlops", "finops", "saas", "paas", "iaas",
+)
+
+
+def _strip_skill_version(token: str) -> str:
+    """Strips trailing numeric version qualifiers (e.g. 'python 3.11' -> 'python')."""
+    return re.sub(r"\s+v?\d+(?:\.\d+)*$", "", token).strip()
+
+
+def normalize_skill_match_tokens(skill: str) -> set[str]:
+    """Produces normalized, word-safe matching keys for a skill without substring collisions."""
+    raw = re.sub(r"\s+", " ", str(skill or "").strip())
+    if not raw:
+        return set()
+
+    parts = [p.strip() for p in re.split(r"\s+/\s+", raw) if p.strip()] or [raw]
+    tokens: set[str] = set()
+    for part in parts:
+        for tok in _extract_skill_subtokens(part):
+            tokens.add(tok)
+            versionless = _strip_skill_version(tok)
+            if versionless and versionless != tok:
+                canon_v = canonicalize_skill(versionless).lower()
+                tokens.add(versionless)
+                if canon_v:
+                    tokens.add(canon_v)
+
+    expanded: set[str] = set(tokens)
+    for tok in tokens:
+        if len(tok) >= 4 and tok.endswith("s") and not tok.endswith(_NON_PLURAL_SKILL_SUFFIXES):
+            singular = tok[:-1]
+            expanded.add(singular)
+            canon_s = canonicalize_skill(singular).lower()
+            if canon_s:
+                expanded.add(canon_s)
+    return expanded
 
 
 def normalize_numeric_ranges(text: str) -> str:
@@ -575,13 +616,16 @@ def normalize_skill_categories(
     return result
 
 
-def flatten_skill_categories(categories: Optional[List[Dict[str, Any]]]) -> List[str]:
+def flatten_skill_categories(
+    categories: Optional[List[Dict[str, Any]]],
+    max_skills: int = MAX_TOTAL_SKILLS,
+) -> List[str]:
     """Flattens categorized skills into a canonical deduplicated flat list."""
     flat: List[str] = []
     for cat in categories or []:
         if isinstance(cat, dict):
             flat.extend(cat.get("items") or [])
-    return canonicalize_and_dedupe_skills(flat, max_skills=MAX_TOTAL_SKILLS)
+    return canonicalize_and_dedupe_skills(flat, max_skills=max_skills)
 
 
 def is_present_date(raw: str) -> bool:
@@ -892,12 +936,155 @@ def _estimate_resume_word_count(
     return len(" ".join(parts).split())
 
 
+def _parse_year_month(raw_date: str) -> Optional[Tuple[int, int]]:
+    """Parses 'MMM YYYY' or 'YYYY' into (year, month) for timeline comparison."""
+    cleaned = str(raw_date or "").strip().lower()
+    if not cleaned or is_present_date(cleaned):
+        return None
+    m = re.match(r"^([a-z]+)\s+(\d{4})$", cleaned)
+    if m and m.group(1) in _MONTH_NAMES:
+        return (int(m.group(2)), _MONTH_NAMES[m.group(1)])
+    y = re.match(r"^(\d{4})$", cleaned)
+    if y:
+        return (int(y.group(1)), 1)
+    return None
+
+
+def _check_timeline_overlaps(experience_blocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Detects true multi-month overlapping dates between adjacent roles (same-month transitions allowed)."""
+    warnings: List[Dict[str, Any]] = []
+    parsed_roles: List[Tuple[int, str, Optional[Tuple[int, int]], Optional[Tuple[int, int]], str, str]] = []
+    for idx, exp in enumerate(experience_blocks or []):
+        if not isinstance(exp, dict):
+            continue
+        start_str = normalize_resume_date(str(exp.get("start_date") or ""))
+        end_str = normalize_resume_date(str(exp.get("end_date") or ""))
+        label = str(exp.get("company") or exp.get("role") or f"Role #{idx + 1}").strip()
+        parsed_roles.append((idx, label, _parse_year_month(start_str), _parse_year_month(end_str), start_str, end_str))
+
+    for i in range(len(parsed_roles) - 1):
+        newer_idx, newer_label, newer_start, _, newer_start_str, _ = parsed_roles[i]
+        older_idx, older_label, _, older_end, _, older_end_str = parsed_roles[i + 1]
+        if not newer_start or not older_end:
+            continue
+        if older_end > newer_start:
+            warnings.append({
+                "id": f"timeline-overlap-{newer_idx}-{older_idx}",
+                "severity": "warning",
+                "category_label": "Timeline Overlap",
+                "category": "timeline",
+                "message": f"{older_label} (ended {older_end_str}) overlaps with {newer_label} (started {newer_start_str}). Verify dates.",
+                "location": f"Experience #{newer_idx + 1} / #{older_idx + 1}",
+                "target_path": f"experience[{older_idx}].end_date",
+                "fix_type": "metric_prompt",
+                "suggested_value": None,
+                "original_value": older_end_str,
+            })
+    return warnings
+
+
+def _check_unbacked_skills(
+    skill_categories: Optional[List[Dict[str, Any]]],
+    experience_blocks: List[Dict[str, Any]],
+    projects: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Flags skills in Core Skills that have zero supporting mention in Experience or Projects."""
+    skills = flatten_skill_categories(skill_categories, max_skills=60)
+    if not skills:
+        return []
+    evidence_parts: List[str] = []
+    for exp in experience_blocks or []:
+        if not isinstance(exp, dict):
+            continue
+        evidence_parts.append(str(exp.get("role") or ""))
+        for b in exp.get("bullets") or []:
+            evidence_parts.append(b.get("text", "") if isinstance(b, dict) else str(b or ""))
+    for proj in projects or []:
+        if not isinstance(proj, dict):
+            continue
+        evidence_parts.extend([str(proj.get("name") or ""), str(proj.get("description") or "")])
+        for b in proj.get("bullets") or []:
+            evidence_parts.append(b.get("text", "") if isinstance(b, dict) else str(b or ""))
+
+    corpus = " ".join(evidence_parts).strip().lower()
+    if not corpus:
+        return []
+
+    unbacked: List[str] = []
+    for skill in skills:
+        tokens = normalize_skill_match_tokens(skill)
+        if not any(_has_keyword_boundary(corpus, tok) for tok in tokens):
+            unbacked.append(skill)
+
+    if not unbacked:
+        return []
+    preview = ", ".join(unbacked[:8])
+    extra = f" (+{len(unbacked) - 8} more)" if len(unbacked) > 8 else ""
+    return [{
+        "id": "unbacked-skills",
+        "severity": "warning",
+        "category_label": "Unbacked Skills",
+        "category": "unbacked_skills",
+        "message": f"{len(unbacked)} skill(s) in Core Skills have no proof in Experience or Projects: {preview}{extra}. Back them up in a bullet/project or remove unbacked claims.",
+        "location": "Core Skills",
+        "target_path": "skill_categories",
+        "fix_type": "metric_prompt",
+        "suggested_value": None,
+        "original_value": None,
+    }]
+
+
+def _check_persona_mismatch(
+    experience_blocks: List[Dict[str, Any]],
+    summary: str,
+    job_title: str,
+    job_description: str,
+) -> List[Dict[str, Any]]:
+    """Flags EM headcount framing when the target JD asks for a hands-on IC / 'Team of One' builder."""
+    jd_text = f"{job_title or ''} {job_description or ''}".lower()
+    if not jd_text.strip():
+        return []
+    ic_signals = ("team of one", "hands-on", "individual contributor", "zero to one", "0-to-1", "rapid prototyping", "founding engineer", "lead engineer")
+    em_jd_signals = ("people manager", "direct reports", "manage engineering teams", "engineering manager")
+    is_ic_jd = any(s in jd_text for s in ic_signals) and not any(s in jd_text for s in em_jd_signals)
+    if not is_ic_jd:
+        return []
+
+    recent_text = " ".join([
+        summary or "",
+        *[
+            f"{e.get('role', '')} {' '.join(str(b) for b in (e.get('bullets') or []))}"
+            for e in (experience_blocks or [])[:2]
+            if isinstance(e, dict)
+        ],
+    ]).lower()
+    em_resume_signals = ("engineering manager", "engineering teams", "direct reports", "people management", "led 3 engineering", "lead four engineering")
+    if not any(s in recent_text for s in em_resume_signals):
+        return []
+
+    return [{
+        "id": "persona-em-vs-ic",
+        "severity": "warning",
+        "category_label": "Role Framing",
+        "category": "persona_mismatch",
+        "message": "JD targets a hands-on IC / 'Team of One' builder while your recent framing emphasizes Engineering Manager headcount leadership. Foreground hands-on architecture, prototyping, and solo builds.",
+        "location": "Summary & Recent Roles",
+        "target_path": "summary",
+        "fix_type": "metric_prompt",
+        "suggested_value": None,
+        "original_value": None,
+    }]
+
+
 def lint_resume(
     experience_blocks: List[Dict[str, Any]],
     education: Optional[List[Dict[str, Any]]] = None,
     skill_categories: Optional[List[Dict[str, Any]]] = None,
     summary: str = "",
     reference_year: Optional[int] = None,
+    projects: Optional[List[Dict[str, Any]]] = None,
+    job_title: str = "",
+    job_description: str = "",
 ) -> List[Dict[str, Any]]:
     """Runs high-precision, page-budget-aware pre-export checks returning actionable LintIssues."""
     warnings: List[Dict[str, Any]] = []
@@ -1013,6 +1200,10 @@ def lint_resume(
             "suggested_value": str(MAX_TOTAL_SKILLS),
             "original_value": None,
         })
+
+    warnings.extend(_check_unbacked_skills(skill_categories, experience_blocks or [], projects=projects))
+    warnings.extend(_check_timeline_overlaps(experience_blocks or []))
+    warnings.extend(_check_persona_mismatch(experience_blocks or [], summary or "", job_title, job_description))
 
     return warnings
 

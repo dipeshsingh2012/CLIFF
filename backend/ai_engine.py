@@ -20,9 +20,11 @@ from pydantic import BaseModel
 
 from resume_normalizer import (
     canonicalize_and_dedupe_skills,
+    canonicalize_skill,
     group_flat_skills_into_categories,
     is_present_date,
     normalize_resume_date,
+    normalize_skill_match_tokens,
     normalize_tailored_resume,
 )
 from resume_schemas import ResumeSchema
@@ -436,15 +438,102 @@ def _heuristic_skill_extraction(text: str) -> Dict[str, Any]:
     }
 
 
+MAX_JD_PROMPT_CHARS = 16000
+
+_LINKEDIN_CHROME_CUTOFF_RE = re.compile(
+    r"(?im)^(?:set alert for similar jobs|job search (?:faster|smarter) with premium|more jobs|see more jobs like this|looking for talent\??|linkedin corporation\s*©|select language)$"
+)
+
+
+def _strip_jd_chrome(raw_description: str) -> str:
+    """Strips trailing LinkedIn page chrome (upsells, related jobs, footer) before LLM prompts."""
+    if not raw_description:
+        return ""
+    match = _LINKEDIN_CHROME_CUTOFF_RE.search(raw_description)
+    return raw_description[:match.start()].strip() if match else raw_description.strip()
+
+
+def extract_posting_listed_skills(raw_description: str) -> List[str]:
+    """Deterministically extracts LinkedIn's explicit 'Skills: a, b, c' line from a job description."""
+    if not raw_description:
+        return []
+    match = re.search(r"(?im)^skills:\s*(.+)$", raw_description)
+    if not match or "," not in match.group(1):
+        return []
+    skills: List[str] = []
+    seen: set[str] = set()
+    for part in match.group(1).split(","):
+        cleaned = re.sub(r"\s+", " ", part.strip())
+        if not cleaned or len(cleaned) > 80:
+            continue
+        canon = canonicalize_skill(cleaned) or cleaned
+        key = canon.lower()
+        if key not in seen:
+            seen.add(key)
+            skills.append(canon)
+    return skills
+
+
+def merge_posting_skills(extracted_hard: List[str], posting_skills: List[str]) -> List[str]:
+    """Merges explicit posting skills into extracted_hard without token-level duplicates."""
+    merged = list(extracted_hard or [])
+    existing_tokens: set[str] = set()
+    for skill in merged:
+        existing_tokens.update(normalize_skill_match_tokens(skill))
+    for skill in posting_skills or []:
+        tokens = normalize_skill_match_tokens(skill)
+        if tokens and not (tokens & existing_tokens):
+            merged.append(skill)
+            existing_tokens.update(tokens)
+    return merged
+
+
+def compute_skill_match(
+    extracted_hard: List[str],
+    extracted_soft: List[str],
+    candidate_skills: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Matches extracted JD hard skills against candidate skills using canonical token intersection."""
+    candidate_tokens: set[str] = set()
+    for skill in candidate_skills or []:
+        candidate_tokens.update(normalize_skill_match_tokens(skill))
+
+    matched_skills: List[str] = []
+    missing_skills: List[str] = []
+    for req in extracted_hard or []:
+        req_tokens = normalize_skill_match_tokens(req)
+        if req_tokens and (req_tokens & candidate_tokens):
+            matched_skills.append(req)
+        else:
+            missing_skills.append(req)
+
+    if extracted_hard or extracted_soft:
+        hard_match_ratio = len(matched_skills) / max(len(extracted_hard), 1)
+        base_score = int(hard_match_ratio * 80)
+        soft_bonus = min(20, len(extracted_soft) * 5)
+        match_score = min(98, max(25, base_score + soft_bonus))
+    else:
+        match_score = 75
+
+    return {
+        "matched_skills": sorted(list(set(matched_skills))),
+        "missing_skills": sorted(list(set(missing_skills))),
+        "match_score": match_score,
+    }
+
+
 def parse_job_intelligence(raw_description: str, title: str = "", company: str = "", candidate_skills: Optional[List[str]] = None) -> Dict[str, Any]:
     """Extracts required skills, experience level, summary, and computes match score against candidate skills."""
     if candidate_skills is None:
         candidate_skills = []
 
+    posting_skills = extract_posting_listed_skills(raw_description)
+    cleaned_jd = _strip_jd_chrome(raw_description)
+
     prompt = f"""
 Analyze this job description for position "{title}" at "{company}".
 Job Description:
-\"\"\"{raw_description[:4000]}\"\"\"
+\"\"\"{cleaned_jd[:MAX_JD_PROMPT_CHARS]}\"\"\"
 
 User's Profile Skills:
 {json.dumps(candidate_skills)}
@@ -462,45 +551,228 @@ Return a strict JSON object with:
 """
     result = _call_llm_json(prompt, operation="parse_job_intelligence")
     if not result:
-        result = _heuristic_skill_extraction(raw_description)
+        result = _heuristic_skill_extraction(cleaned_jd or raw_description)
     else:
         if not result.get("workplace_type"):
-            heuristic_data = _heuristic_skill_extraction(raw_description)
+            heuristic_data = _heuristic_skill_extraction(cleaned_jd or raw_description)
             result["workplace_type"] = heuristic_data.get("workplace_type", "")
 
-    # Match computation
-    extracted_hard = result.get("extracted_hard_skills", [])
+    extracted_hard = merge_posting_skills(result.get("extracted_hard_skills", []), posting_skills)
+    result["extracted_hard_skills"] = extracted_hard
     extracted_soft = result.get("extracted_soft_skills", [])
-    matched_skills = []
-    missing_skills = []
+    match_result = compute_skill_match(extracted_hard, extracted_soft, candidate_skills)
+    result.update(match_result)
 
-    user_skills_lower = {s.lower(): s for s in candidate_skills}
-
-    for req in extracted_hard:
-        req_lower = req.lower()
-        matched = False
-        for u_low in user_skills_lower:
-            if req_lower == u_low or req_lower in u_low or u_low in req_lower:
-                matched_skills.append(req)
-                matched = True
-                break
-        if not matched:
-            missing_skills.append(req)
-
-    # Match score (0-100)
-    if extracted_hard or extracted_soft:
-        hard_match_ratio = len(matched_skills) / max(len(extracted_hard), 1)
-        base_score = int(hard_match_ratio * 80)
-        soft_bonus = min(20, len(extracted_soft) * 5)
-        match_score = min(98, max(25, base_score + soft_bonus))
-    else:
-        match_score = 75
-
-    result["matched_skills"] = sorted(list(set(matched_skills)))
-    result["missing_skills"] = sorted(list(set(missing_skills)))
-    result["match_score"] = match_score
-
+    logger.info(
+        "[AI Engine] state=skill_match_computed title=%s posting_skills=%d matched=%d missing=%d score=%d",
+        title,
+        len(posting_skills),
+        len(result["matched_skills"]),
+        len(result["missing_skills"]),
+        result["match_score"],
+    )
     return result
+
+
+def _validate_gap_opportunity_item(
+    item: Dict[str, Any],
+    experience_blocks: List[Dict[str, Any]],
+    project_blocks: List[Dict[str, Any]],
+    profile_summary: str,
+) -> Optional[Dict[str, Any]]:
+    """Validates one LLM-proposed gap insertion against actual Master Resume indices."""
+    skill = str(item.get("skill") or "").strip()
+    target_type = str(item.get("target_type") or "").strip().lower()
+    if not skill or target_type not in ("experience", "project", "summary", "skills"):
+        return None
+
+    target_index = item.get("target_index")
+    bullet_index = item.get("existing_bullet_index")
+    target_label = str(item.get("target_label") or "").strip()
+
+    if target_type in ("experience", "project"):
+        blocks = experience_blocks if target_type == "experience" else project_blocks
+        if not isinstance(target_index, int) or not (0 <= target_index < len(blocks)):
+            return None
+        block = blocks[target_index]
+        bullets = block.get("bullets") or []
+        if not isinstance(bullet_index, int) or not (0 <= bullet_index < len(bullets)):
+            bullet_index = None
+        if not target_label:
+            role = block.get("role") or block.get("title") or block.get("name") or f"{target_type.title()} #{target_index + 1}"
+            company = block.get("company") or ""
+            target_label = f"{role} @ {company}".strip(" @") if company else str(role)
+    elif target_type == "summary":
+        if not profile_summary.strip():
+            return None
+        target_index = None
+        bullet_index = None
+        target_label = target_label or "Executive Summary"
+    else:
+        target_index = None
+        bullet_index = None
+        target_label = target_label or "Core Skills Matrix"
+
+    confidence = str(item.get("confidence") or "medium").strip().lower()
+    if confidence not in ("high", "medium"):
+        confidence = "medium"
+
+    return {
+        "skill": skill,
+        "confidence": confidence,
+        "target_type": target_type,
+        "target_index": target_index,
+        "target_label": target_label,
+        "existing_bullet_index": bullet_index,
+        "existing_text": str(item.get("existing_text") or "").strip()[:320],
+        "proposed_angle": str(item.get("proposed_angle") or "").strip()[:400],
+        "clarifying_question": str(item.get("clarifying_question") or "").strip()[:280],
+    }
+
+
+def analyze_skill_gap_opportunities(
+    job_title: str,
+    company: str,
+    raw_description: str,
+    missing_skills: List[str],
+    profile_summary: str,
+    experience_blocks: List[Dict[str, Any]],
+    project_blocks: List[Dict[str, Any]],
+    candidate_skills: List[str],
+) -> Dict[str, Any]:
+    """Finds truthful places in the existing Master Resume to surface job skill gaps without inventing projects."""
+    analyzed_gaps = [str(s).strip() for s in (missing_skills or []) if str(s).strip()]
+    if not analyzed_gaps:
+        return {"analyzed_gaps": [], "opportunities": [], "genuine_gaps": []}
+
+    if not (experience_blocks or project_blocks or (profile_summary or "").strip()):
+        return {
+            "analyzed_gaps": analyzed_gaps,
+            "opportunities": [],
+            "genuine_gaps": [
+                {
+                    "skill": s,
+                    "reason": "Populate your Master Resume first so CLIFF can find truthful anchors.",
+                }
+                for s in analyzed_gaps
+            ],
+        }
+
+    indexed_exp = [
+        {
+            "index": idx,
+            "role": b.get("role") or b.get("title") or "",
+            "company": b.get("company") or "",
+            "bullets": list(b.get("bullets") or []),
+        }
+        for idx, b in enumerate(experience_blocks)
+    ]
+    indexed_proj = [
+        {
+            "index": idx,
+            "name": b.get("name") or b.get("title") or "",
+            "bullets": list(b.get("bullets") or []),
+        }
+        for idx, b in enumerate(project_blocks)
+    ]
+
+    prompt = f"""You are a truthful career coach auditing a candidate's Master Resume against missing JD skills for "{job_title}" at "{company}".
+
+STRICT NON-FABRICATION RULES:
+1. NEVER invent new projects, new employers, new roles, or fake metrics.
+2. ONLY propose an opportunity when an EXISTING role, project, bullet, or summary in the Master Resume clearly reflects adjacent or underlying work where the missing skill/keyword can be truthfully surfaced or clarified.
+3. If a missing skill (e.g., a language/framework the candidate has no evidence of, like Java or Vue.js) has NO truthful anchor in the Master Resume, put it in "genuine_gaps" instead.
+4. Every opportunity MUST reference an exact valid index from experience_blocks or project_blocks (or target_type "summary"/"skills").
+
+Missing JD Skills to Evaluate:
+{json.dumps(analyzed_gaps)}
+
+Candidate Master Resume:
+- Summary: {json.dumps(profile_summary or "")}
+- Existing Skills: {json.dumps(candidate_skills or [])}
+- experience_blocks: {json.dumps(indexed_exp)}
+- project_blocks: {json.dumps(indexed_proj)}
+
+Job Description Excerpt:
+\"\"\"{_strip_jd_chrome(raw_description or "")[:MAX_JD_PROMPT_CHARS]}\"\"\"
+
+Return strict JSON:
+{{
+  "opportunities": [
+    {{
+      "skill": "exact skill from Missing JD Skills",
+      "confidence": "high" | "medium",
+      "target_type": "experience" | "project" | "summary" | "skills",
+      "target_index": 0,
+      "target_label": "Role @ Company or Project Name",
+      "existing_bullet_index": 0,
+      "existing_text": "short verbatim quote from that existing bullet or summary",
+      "proposed_angle": "1 sentence explaining how to truthfully weave this keyword into the existing work",
+      "clarifying_question": "1 concrete question to confirm truthfulness with the user interactively"
+    }}
+  ],
+  "genuine_gaps": [
+    {{
+      "skill": "exact skill from Missing JD Skills",
+      "reason": "Brief reason why no truthful anchor exists in the Master Resume"
+    }}
+  ]
+}}
+"""
+    parsed, telemetry = _call_llm_json_with_telemetry(
+        prompt,
+        operation="analyze_skill_gap_opportunities",
+        allow_heuristic_fallback=False,
+    )
+    if not parsed or not isinstance(parsed, dict):
+        err = telemetry.get("error") or "Vertex AI gap opportunity analysis failed"
+        logger.error("[AI Engine] state=gap_opportunities_failed title=%s error=%s", job_title, err)
+        raise RuntimeError(err)
+
+    valid_opportunities: List[Dict[str, Any]] = []
+    covered_skills: set[str] = set()
+    for raw_item in parsed.get("opportunities") or []:
+        if not isinstance(raw_item, dict):
+            continue
+        validated = _validate_gap_opportunity_item(
+            raw_item, experience_blocks, project_blocks, profile_summary or ""
+        )
+        if validated and validated["skill"].lower() not in covered_skills:
+            valid_opportunities.append(validated)
+            covered_skills.add(validated["skill"].lower())
+
+    genuine_gaps: List[Dict[str, str]] = []
+    for raw_gap in parsed.get("genuine_gaps") or []:
+        if not isinstance(raw_gap, dict):
+            continue
+        skill = str(raw_gap.get("skill") or "").strip()
+        if skill and skill.lower() not in covered_skills:
+            genuine_gaps.append({
+                "skill": skill,
+                "reason": str(raw_gap.get("reason") or "No truthful anchor found in Master Resume.").strip()[:240],
+            })
+            covered_skills.add(skill.lower())
+
+    for skill in analyzed_gaps:
+        if skill.lower() not in covered_skills:
+            genuine_gaps.append({
+                "skill": skill,
+                "reason": "No truthful anchor found in Master Resume; bridge via Mini-LMS instead.",
+            })
+            covered_skills.add(skill.lower())
+
+    logger.info(
+        "[AI Engine] state=gap_opportunities_analyzed title=%s opportunities=%d genuine_gaps=%d model=%s",
+        job_title,
+        len(valid_opportunities),
+        len(genuine_gaps),
+        telemetry.get("model"),
+    )
+    return {
+        "analyzed_gaps": analyzed_gaps,
+        "opportunities": valid_opportunities,
+        "genuine_gaps": genuine_gaps,
+    }
 
 
 def _build_grounded_fallback_experience(
@@ -1075,18 +1347,39 @@ def _merge_suggested_experience(
     raw_suggested: Any,
     current_experience: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Normalizes Co-Pilot suggested_experience while preserving original_bullets and metadata."""
+    """Patches Co-Pilot suggested_experience onto current_experience without ever dropping untouched roles."""
     if not isinstance(raw_suggested, list) or not raw_suggested:
         return []
-    merged: List[Dict[str, Any]] = []
+    merged: List[Dict[str, Any]] = [
+        dict(e) for e in (current_experience or []) if isinstance(e, dict)
+    ]
+
+    def _find_target_index(item: Dict[str, Any], fallback_idx: int) -> Optional[int]:
+        comp = str(item.get("company") or "").strip().lower()
+        role = str(item.get("role") or "").strip().lower()
+        if comp:
+            for i, existing in enumerate(merged):
+                ex_comp = str(existing.get("company") or "").strip().lower()
+                ex_role = str(existing.get("role") or "").strip().lower()
+                if ex_comp == comp and (not role or ex_role == role):
+                    return i
+            for i, existing in enumerate(merged):
+                if str(existing.get("company") or "").strip().lower() == comp:
+                    return i
+        if 0 <= fallback_idx < len(merged):
+            return fallback_idx
+        return None
+
+    updated_any = False
     for idx, item in enumerate(raw_suggested):
         if not isinstance(item, dict):
             continue
-        base = current_experience[idx] if idx < len(current_experience) and isinstance(current_experience[idx], dict) else {}
         bullets = [str(b).strip().lstrip("•-* ") for b in (item.get("bullets") or []) if str(b).strip()]
         if not bullets:
             continue
-        merged.append({
+        target_idx = _find_target_index(item, idx)
+        base = merged[target_idx] if target_idx is not None else {}
+        patched = {
             **base,
             "role": str(item.get("role") or base.get("role") or "").strip() or "Experience",
             "company": str(item.get("company") or base.get("company") or "").strip(),
@@ -1098,8 +1391,14 @@ def _merge_suggested_experience(
             "bullets": bullets,
             "original_bullets": list(base.get("original_bullets") or item.get("original_bullets") or []),
             "skills_used": list(item.get("skills_used") or base.get("skills_used") or []),
-        })
-    return merged
+        }
+        if target_idx is not None:
+            merged[target_idx] = patched
+        else:
+            merged.append(patched)
+        updated_any = True
+
+    return merged if updated_any else []
 
 
 def _heuristic_tailored_copilot_turn(
@@ -1180,6 +1479,29 @@ def copilot_tailored_resume_turn(
         f"{'USER' if m.get('role') == 'user' else 'CO-PILOT'}: {str(m.get('content') or '').strip()}"
         for m in messages[-12:]
     )
+    compact_current_exp = [
+        {
+            "role": e.get("role", ""),
+            "company": e.get("company", ""),
+            "start_date": e.get("start_date", ""),
+            "end_date": e.get("end_date", ""),
+            "is_current": bool(e.get("is_current", False)),
+            "period": e.get("period", ""),
+            "bullets": list(e.get("bullets") or []),
+        }
+        for e in (current_experience or [])
+        if isinstance(e, dict)
+    ]
+    compact_master_exp = [
+        {
+            "role": e.get("role", ""),
+            "company": e.get("company", ""),
+            "period": e.get("period", ""),
+            "bullets": list(e.get("bullets") or []),
+        }
+        for e in (experience_blocks or [])
+        if isinstance(e, dict)
+    ]
     prompt = f"""
 You are CLIFF's Full-Resume Job Studio Co-Pilot helping a candidate refine their ENTIRE tailored resume (summary, experience bullets, and skills) for "{job_title}" at "{company}".
 Focus section: {focus_section} (NOTE: if the user asks to update experience, roles, projects, metrics, or the whole resume, ALWAYS update `suggested_experience` even if focus_section is "general" or "summary"!)
@@ -1190,7 +1512,7 @@ STRICT GROUNDING RULES:
 2. DESIGNATION RULE: In any `suggested_summary`, ALWAYS anchor on the candidate's ACTUAL current designation ("{current_designation}") — NEVER claim or copy "{job_title}" as the candidate's current title unless they already hold it.
 3. METRIC PLACEHOLDER REMOVAL: If the user says they do not have or do not remember specific metrics (or asks to remove `[X%]` / `[$X]` placeholders), rewrite those bullets cleanly in `suggested_experience` focusing on concrete technical scope, architecture, ownership, and qualitative impact — with ZERO `[X%]` placeholders and ZERO invented numbers.
 4. FULL-RESUME UPDATES: Inspect the CURRENT TAILORED EXPERIENCE DRAFT below. Whenever the user gives feedback about their roles/projects (e.g., which roles were hands-on vs management, removing placeholders, or adjusting bullets), return the COMPLETE updated `suggested_experience` array preserving each role's `role`, `company`, `start_date`, `end_date`, `is_current`, and `period`, with the revised `bullets`.
-5. Only include `suggested_skills` that exist in the candidate's ground-truth profile skills or experience blocks and genuinely help ATS coverage for this JD.
+5. Only include `suggested_skills` that are truthfully supported by the candidate's profile skills or existing experience blocks (including verified adjacent JD keywords the user explicitly asks to surface in existing roles, e.g., surfacing "data pipelines" from existing ETL pipelines or "API integrations" from existing API Gateway work). When the user requests keyword insertion, ALWAYS return the concrete revised `suggested_experience` and `suggested_skills` immediately so they can preview and save, alongside any optional clarifying `follow_up_questions`.
 6. Return `suggested_summary` as `null` if no summary change is needed; return `suggested_experience` as `null` if no experience bullet change is needed.
 
 Target Job Description (excerpt):
@@ -1201,14 +1523,14 @@ Current Tailored Summary:
 \"\"\"{current_summary[:2000]}\"\"\"
 
 Current Tailored Experience Draft (edit these roles/bullets when returning `suggested_experience`):
-{json.dumps(current_experience[:8], ensure_ascii=False)[:8000]}
+{json.dumps(compact_current_exp, ensure_ascii=False)}
 
-Current Tailored Skills: {json.dumps(highlighted_skills[:30])}
-Missing ATS Keywords: {json.dumps(missing_keywords[:20])}
+Current Tailored Skills: {json.dumps(highlighted_skills[:60])}
+Missing ATS Keywords: {json.dumps(missing_keywords[:30])}
 
 === CANDIDATE GROUND-TRUTH MASTER PROFILE ===
-Profile Skills: {json.dumps(profile_skills[:50])}
-Master Experience Blocks: {json.dumps((experience_blocks or [])[:6], ensure_ascii=False)[:4000]}
+Profile Skills: {json.dumps(profile_skills[:60])}
+Master Experience Blocks: {json.dumps(compact_master_exp, ensure_ascii=False)}
 
 Conversation:
 {transcript}
@@ -1238,13 +1560,17 @@ Return STRICT JSON:
         msg = str(result.get("assistant_message") or "").strip()
         suggested_summary = str(result.get("suggested_summary") or "").strip()
         suggested_experience = _merge_suggested_experience(result.get("suggested_experience"), current_experience)
-        allowed_lower = {s.lower(): s for s in (profile_skills or []) if isinstance(s, str) and s.strip()}
+        allowed_lower = {
+            s.lower(): s
+            for s in (*(profile_skills or []), *(missing_keywords or []))
+            if isinstance(s, str) and s.strip()
+        }
         raw_skills = [str(s).strip() for s in (result.get("suggested_skills") or []) if str(s).strip()]
         grounded_skills = [
             allowed_lower.get(s.lower(), s)
             for s in raw_skills
             if not allowed_lower or s.lower() in allowed_lower
-        ][:10]
+        ][:15]
         questions = [str(q).strip() for q in (result.get("follow_up_questions") or []) if str(q).strip()][:3]
         if msg:
             return {

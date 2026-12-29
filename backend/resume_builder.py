@@ -23,6 +23,7 @@ from resume_normalizer import (
     lint_resume,
     normalize_experience_item,
     normalize_skill_categories,
+    normalize_skill_match_tokens,
 )
 
 logger = logging.getLogger("cliff.resume")
@@ -65,44 +66,83 @@ def compute_resume_ats_score(
     target_hard_skills: List[str],
     target_soft_skills: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Computes a deterministic 0-100 ATS keyword match score and keyword breakdown."""
+    """Computes a deterministic 0-100 ATS keyword match score aligned with JobIntelligence hard skills."""
     corpus = _collect_resume_corpus(tailored_summary, tailored_experience, highlighted_skills)
     hard = [s.strip() for s in (target_hard_skills or []) if str(s).strip()]
     soft = [s.strip() for s in (target_soft_skills or []) if str(s).strip()]
 
-    # Deduplicate preserving order (hard skills weighted 2x vs soft skills 1x)
+    # Track hard skills (matching Job Detail & Keyword Insertion 1-to-1); only use soft skills if no hard skills exist.
+    active_targets = hard if hard else soft
     seen: set[str] = set()
-    weighted_terms: List[Tuple[str, int]] = []
-    for skill in hard:
+    unique_terms: List[str] = []
+    for skill in active_targets:
         key = skill.lower()
         if key not in seen:
             seen.add(key)
-            weighted_terms.append((skill, 2))
-    for skill in soft:
-        key = skill.lower()
-        if key not in seen:
-            seen.add(key)
-            weighted_terms.append((skill, 1))
+            unique_terms.append(skill)
 
-    if not weighted_terms:
+    if not unique_terms:
         score = min(MAX_SCORE, max(MIN_SCORE, 60 + min(30, len(highlighted_skills or []) * 3)))
         return {"score": score, "matched_keywords": list(highlighted_skills or [])[:12], "missing_keywords": []}
 
+    skill_tokens: set[str] = set()
+    for sk in highlighted_skills or []:
+        skill_tokens.update(normalize_skill_match_tokens(sk))
+
     matched: List[str] = []
     missing: List[str] = []
-    earned = 0
-    total = 0
-    for term, weight in weighted_terms:
-        total += weight
-        if _keyword_present(corpus, term):
+    for term in unique_terms:
+        term_tokens = normalize_skill_match_tokens(term)
+        if (term_tokens and (term_tokens & skill_tokens)) or _keyword_present(corpus, term):
             matched.append(term)
-            earned += weight
         else:
             missing.append(term)
 
-    raw_score = round((earned / total) * 100) if total else 0
+    raw_score = round((len(matched) / len(unique_terms)) * 100) if unique_terms else 0
     clamped = max(MIN_SCORE, min(MAX_SCORE, int(raw_score)))
     return {"score": clamped, "matched_keywords": matched, "missing_keywords": missing}
+
+
+def build_master_resume_copy(
+    profile: UserProfile,
+    profile_sections: Dict[str, Any],
+    matched_skills: List[str],
+    missing_skills: List[str],
+) -> Dict[str, Any]:
+    """Builds an exact, untruncated copy of the Master Resume for per-job interactive tailoring."""
+    copied_experience: List[Dict[str, Any]] = []
+    for block in profile.experience_blocks or []:
+        if not isinstance(block, dict):
+            continue
+        bullets = [str(b).strip() for b in (block.get("bullets") or []) if str(b).strip()]
+        copied_block = dict(block)
+        copied_block["bullets"] = bullets
+        copied_block["original_bullets"] = list(bullets)
+        copied_experience.append(normalize_experience_item(copied_block, enforce_budget=False))
+
+    categories = normalize_skill_categories(
+        profile_sections.get("skill_categories") or None,
+        fallback_flat_skills=list(profile.skills or []),
+        max_total_skills=80,
+    )
+    highlighted = flatten_skill_categories(categories, max_skills=80) if categories else list(profile.skills or [])
+    summary = str(profile_sections.get("summary") or "").strip()
+
+    notes_parts: List[str] = []
+    if matched_skills:
+        notes_parts.append(f"Matched skills already present: {', '.join(matched_skills[:6])}.")
+    if missing_skills:
+        notes_parts.append(
+            f"Use Keyword Insertion to truthfully weave relevant gaps ({', '.join(missing_skills[:5])}) into your existing roles."
+        )
+
+    return {
+        "tailored_summary": summary,
+        "tailored_experience": copied_experience,
+        "skill_categories": categories,
+        "highlighted_skills": highlighted,
+        "match_strategy_notes": " ".join(notes_parts),
+    }
 
 
 def _resolve_job_targets(
@@ -122,13 +162,18 @@ def _resolve_job_targets(
 def serialize_tailored_resume(
     record: TailoredResume,
     education: Optional[List[Dict[str, Any]]] = None,
+    projects: Optional[List[Dict[str, Any]]] = None,
+    profile_links: Optional[List[Dict[str, str]]] = None,
+    job_title: str = "",
+    job_description: str = "",
 ) -> Dict[str, Any]:
     """Serializes a TailoredResume SQLModel row into an API-ready dictionary."""
     categories = normalize_skill_categories(
         record.skill_categories or None,
         fallback_flat_skills=record.highlighted_skills or [],
+        max_total_skills=80,
     )
-    flat_skills = flatten_skill_categories(categories) if categories else list(record.highlighted_skills or [])
+    flat_skills = flatten_skill_categories(categories, max_skills=80) if categories else list(record.highlighted_skills or [])
     normalized_exp = [
         normalize_experience_item(exp, enforce_budget=False)
         for exp in (record.tailored_experience or [])
@@ -139,6 +184,9 @@ def serialize_tailored_resume(
         education=education,
         skill_categories=categories,
         summary=record.tailored_summary or "",
+        projects=projects,
+        job_title=job_title or record.job_title or "",
+        job_description=job_description,
     )
     return {
         "id": record.id,
@@ -149,6 +197,8 @@ def serialize_tailored_resume(
         "tailored_experience": normalized_exp,
         "highlighted_skills": flat_skills,
         "skill_categories": categories,
+        "projects": list(projects or []),
+        "profile_links": list(profile_links or []),
         "match_strategy_notes": record.match_strategy_notes,
         "baseline_match_score": record.baseline_match_score,
         "tailored_match_score": record.tailored_match_score,
@@ -177,8 +227,9 @@ def upsert_tailored_resume(
     categories = normalize_skill_categories(
         generated.get("skill_categories") or None,
         fallback_flat_skills=generated.get("highlighted_skills") or [],
+        max_total_skills=80,
     )
-    skills = flatten_skill_categories(categories)
+    skills = flatten_skill_categories(categories, max_skills=80)
     notes = str(generated.get("match_strategy_notes") or "")
 
     ats = compute_resume_ats_score(summary, experience, skills, target_hard_skills, target_soft_skills)
@@ -263,13 +314,15 @@ def update_tailored_resume_content(
             if isinstance(exp, dict)
         ]
     if skill_categories is not None:
-        normalized_cats = normalize_skill_categories(skill_categories)
+        normalized_cats = normalize_skill_categories(skill_categories, max_total_skills=80)
         record.skill_categories = normalized_cats
-        record.highlighted_skills = flatten_skill_categories(normalized_cats)
+        record.highlighted_skills = flatten_skill_categories(normalized_cats, max_skills=80)
     elif highlighted_skills is not None:
-        normalized_cats = normalize_skill_categories(None, fallback_flat_skills=highlighted_skills)
+        normalized_cats = normalize_skill_categories(
+            None, fallback_flat_skills=highlighted_skills, max_total_skills=80
+        )
         record.skill_categories = normalized_cats
-        record.highlighted_skills = flatten_skill_categories(normalized_cats)
+        record.highlighted_skills = flatten_skill_categories(normalized_cats, max_skills=80)
     if match_strategy_notes is not None:
         record.match_strategy_notes = match_strategy_notes
 
@@ -483,6 +536,7 @@ def build_resume_docx(profile: Optional[UserProfile], record: TailoredResume) ->
     categories = normalize_skill_categories(
         record.skill_categories or None,
         fallback_flat_skills=record.highlighted_skills or [],
+        max_total_skills=80,
     )
     if categories:
         _add_section_heading("Core Skills")
@@ -538,13 +592,43 @@ def build_resume_docx(profile: Optional[UserProfile], record: TailoredResume) ->
                 text_b = str(bullet or "").strip().lstrip("•-* ")
                 if not text_b:
                     continue
-                bp = doc.add_paragraph()
-                bp.paragraph_format.left_indent = Inches(0.24)
-                bp.paragraph_format.first_line_indent = Inches(-0.14)
+                bp = doc.add_paragraph(style="List Bullet")
+                bp.paragraph_format.space_before = Pt(0)
                 bp.paragraph_format.space_after = Pt(2)
-                m_run = bp.add_run("• ")
-                m_run.bold = True
-                m_run.font.size = Pt(9.5)
+                b_run = bp.add_run(text_b)
+                b_run.font.size = Pt(9.5)
+
+    projects = list((profile.resume_sections or {}).get("projects") or []) if profile else []
+    valid_projects = [p for p in projects if isinstance(p, dict) and str(p.get("name") or p.get("title") or "").strip()]
+    if valid_projects:
+        _add_section_heading("Selected Projects")
+        for proj in valid_projects:
+            p_name = str(proj.get("name") or proj.get("title") or "").strip()
+            p_url = str(proj.get("url") or proj.get("link") or "").strip()
+            p_head = doc.add_paragraph()
+            p_head.paragraph_format.space_before = Pt(4)
+            p_head.paragraph_format.space_after = Pt(1)
+            nr = p_head.add_run(p_name)
+            nr.bold = True
+            nr.font.size = Pt(10)
+            nr.font.color.rgb = accent_rgb
+            if p_url:
+                ur = p_head.add_run(f"  |  {format_ats_link_text(p_url)}")
+                ur.font.size = Pt(9)
+                ur.font.color.rgb = RGBColor(0x57, 0x53, 0x4E)
+            desc = str(proj.get("description") or "").strip()
+            if desc:
+                dp = doc.add_paragraph(desc)
+                dp.paragraph_format.space_after = Pt(2)
+                for run in dp.runs:
+                    run.font.size = Pt(9.5)
+            for bullet in proj.get("bullets") or []:
+                text_b = str(bullet or "").strip().lstrip("•-* ")
+                if not text_b:
+                    continue
+                bp = doc.add_paragraph(style="List Bullet")
+                bp.paragraph_format.space_before = Pt(0)
+                bp.paragraph_format.space_after = Pt(2)
                 b_run = bp.add_run(text_b)
                 b_run.font.size = Pt(9.5)
 
@@ -577,6 +661,7 @@ def build_resume_print_html(profile: Optional[UserProfile], record: TailoredResu
     categories = normalize_skill_categories(
         record.skill_categories or None,
         fallback_flat_skills=record.highlighted_skills or [],
+        max_total_skills=80,
     )
     if categories:
         skills_html = "".join(
@@ -607,6 +692,30 @@ def build_resume_print_html(profile: Optional[UserProfile], record: TailoredResu
         exp_blocks.append(
             f'<div class="role-block"><h3>{role}</h3>{subline}'
             f"<ul>{bullets_html}</ul></div>"
+        )
+
+    raw_projects = list((profile.resume_sections or {}).get("projects") or []) if profile else []
+    project_blocks: List[str] = []
+    for proj in raw_projects:
+        if not isinstance(proj, dict):
+            continue
+        p_name = esc(str(proj.get("name") or proj.get("title") or "").strip())
+        if not p_name:
+            continue
+        p_url = str(proj.get("url") or proj.get("link") or "").strip()
+        url_html = (
+            f' <span class="period">| <a href="{esc(p_url)}" target="_blank" rel="noopener noreferrer">{esc(format_ats_link_text(p_url))}</a></span>'
+            if p_url
+            else ""
+        )
+        desc = esc(str(proj.get("description") or "").strip())
+        desc_html = f"<p>{desc}</p>" if desc else ""
+        p_bullets = "".join(
+            f"<li>{esc(str(b))}</li>" for b in (proj.get("bullets") or []) if str(b).strip()
+        )
+        project_blocks.append(
+            f'<div class="role-block"><h3>{p_name}{url_html}</h3>{desc_html}'
+            f'{"<ul>" + p_bullets + "</ul>" if p_bullets else ""}</div>'
         )
 
     logger.info("[ResumeBuilder] state=exported_html resume_id=%s", record.id)
@@ -650,5 +759,6 @@ def build_resume_print_html(profile: Optional[UserProfile], record: TailoredResu
   {"<section><h2>Professional Summary</h2><p>" + summary + "</p></section>" if summary else ""}
   {"<section><h2>Core Skills</h2>" + skills_html + "</section>" if skills_html else ""}
   {"<section><h2>Professional Experience</h2>" + "".join(exp_blocks) + "</section>" if exp_blocks else ""}
+  {"<section><h2>Selected Projects</h2>" + "".join(project_blocks) + "</section>" if project_blocks else ""}
 </body>
 </html>"""

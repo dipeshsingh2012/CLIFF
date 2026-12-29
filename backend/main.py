@@ -53,6 +53,8 @@ from draft_pipeline import (
     record_draft_feedback,
 )
 from resume_builder import (
+    build_master_resume_copy,
+    collect_profile_links,
     compute_resume_ats_score,
     upsert_tailored_resume,
     update_tailored_resume_content,
@@ -80,6 +82,7 @@ from ai_engine import (
     coach_master_resume_turn,
     copilot_tailored_resume_turn,
     review_master_resume_ai,
+    analyze_skill_gap_opportunities,
 )
 from master_resume import (
     deduplicate_skills,
@@ -560,6 +563,11 @@ class LearningRoadmapPayload(BaseModel):
     job_id: Optional[int] = None
     missing_skills: Optional[List[str]] = None
     job_title: Optional[str] = "Software Engineer"
+
+
+class GapOpportunityRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    skills: Optional[List[str]] = PydanticField(default=None, max_length=40)
 
 
 class QuizSubmissionPayload(BaseModel):
@@ -1495,20 +1503,42 @@ def create_or_ingest_job(payload: JobCreatePayload, session: Session = Depends(g
     return {"job": format_job(job), "intelligence": intel_data, "action": "created"}
 
 
+def _serialize_tailored_status(record: Optional[TailoredResume]) -> Optional[Dict[str, Any]]:
+    """Returns lightweight per-job tailoring progress for Pipeline cards and Job Detail views."""
+    if not record:
+        return None
+    return {
+        "resume_id": record.id,
+        "version": record.version or 1,
+        "tailored_match_score": record.tailored_match_score or 0,
+        "matched_keywords": list(record.matched_keywords or []),
+        "missing_keywords": list(record.missing_keywords or []),
+        "updated_at": record.updated_at.isoformat() if record.updated_at else None,
+    }
+
+
 @app.get("/api/jobs")
 def get_jobs(status: Optional[str] = None, session: Session = Depends(get_session)):
-    """Retrieves all tracked jobs, optionally filtered by status, hydrated with intelligence."""
+    """Retrieves all tracked jobs, optionally filtered by status, hydrated with intelligence and tailoring state."""
     start_time = time.perf_counter()
     query = select(Job)
     if status:
         query = query.where(Job.status == status)
 
     jobs = session.exec(query.order_by(Job.created_at.desc())).all()
+    job_ids = [j.id for j in jobs if j.id is not None]
+    tailored_by_job: Dict[int, TailoredResume] = {}
+    if job_ids:
+        for tr in session.exec(select(TailoredResume).where(TailoredResume.job_id.in_(job_ids))).all():
+            if tr.job_id is not None:
+                tailored_by_job[tr.job_id] = tr
+
     results = []
     for job in jobs:
         intel = session.exec(select(JobIntelligence).where(JobIntelligence.job_id == job.id)).first()
         item = format_job(job)
         item["intelligence"] = intel.model_dump() if intel else None
+        item["tailored_status"] = _serialize_tailored_status(tailored_by_job.get(job.id))
         results.append(item)
 
     duration_ms = (time.perf_counter() - start_time) * 1000.0
@@ -1527,16 +1557,69 @@ def get_active_job_urls(session: Session = Depends(get_session)):
 
 @app.get("/api/jobs/{job_id}")
 def get_job_detail(job_id: int, session: Session = Depends(get_session)):
-    """Fetches full job metadata and intelligence breakdown by ID."""
+    """Fetches full job metadata, intelligence breakdown, and tailoring state by ID."""
     job = session.get(Job, job_id)
     if not job:
         logger.warning(f"[Job Detail] Job ID={job_id} not found.")
         raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
     intel = session.exec(select(JobIntelligence).where(JobIntelligence.job_id == job.id)).first()
+    tr = session.exec(select(TailoredResume).where(TailoredResume.job_id == job.id)).first()
     res = format_job(job)
     res["intelligence"] = intel.model_dump() if intel else None
+    res["tailored_status"] = _serialize_tailored_status(tr)
     logger.info(f"[Job Detail] Retrieved Job ID={job_id} ('{job.title}' @ '{job.company}', status='{job.status}', match_score={job.match_score}%)")
     return res
+
+
+@app.post("/api/jobs/{job_id}/gap-opportunities")
+def get_job_gap_opportunities(
+    job_id: int,
+    payload: Optional[GapOpportunityRequest] = None,
+    session: Session = Depends(get_session),
+):
+    """Analyzes a job's missing skills against the existing Master Resume without inventing projects."""
+    job = session.get(Job, job_id)
+    if not job:
+        logger.warning("[Gap Opportunities] state=not_found job_id=%s", job_id)
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+
+    intel = session.exec(select(JobIntelligence).where(JobIntelligence.job_id == job.id)).first()
+    profile = session.exec(select(UserProfile)).first()
+
+    target_skills = (
+        payload.skills
+        if payload and payload.skills is not None
+        else list((intel.missing_skills or []) if intel else [])
+    )
+    sections = resolve_resume_sections(profile) if profile else {}
+    summary = str(sections.get("summary") or "")
+    projects = list(sections.get("projects") or [])
+    experiences = list((profile.experience_blocks or []) if profile else [])
+    candidate_skills = list((profile.skills or []) if profile else [])
+
+    logger.info(
+        "[Gap Opportunities] state=analyzing job_id=%s gaps=%d experiences=%d projects=%d",
+        job_id,
+        len(target_skills),
+        len(experiences),
+        len(projects),
+    )
+    try:
+        analysis = analyze_skill_gap_opportunities(
+            job_title=job.title,
+            company=job.company,
+            raw_description=job.raw_description or "",
+            missing_skills=target_skills,
+            profile_summary=summary,
+            experience_blocks=experiences,
+            project_blocks=projects,
+            candidate_skills=candidate_skills,
+        )
+    except RuntimeError as exc:
+        logger.error("[Gap Opportunities] state=vertex_error job_id=%s error=%s", job_id, exc)
+        raise HTTPException(status_code=502, detail=f"Gap opportunity analysis failed: {exc}")
+
+    return {"job_id": job.id, **analysis}
 
 
 @app.put("/api/jobs/{job_id}/status")
@@ -1661,23 +1744,31 @@ def api_tailor_resume(payload: TailorResumePayload, session: Session = Depends(g
                 target_soft = list(intel.extracted_soft_skills or [])
 
     logger.info(
-        "[AI Tailor Resume] Generating grounded resume for '%s' @ '%s' (job_id=%s, blocks=%s)",
+        "[AI Tailor Resume] Building tailored resume copy for '%s' @ '%s' (job_id=%s, blocks=%s)",
         title,
         company,
         payload.job_id,
         len(profile.experience_blocks or []),
     )
     profile_sections = resolve_resume_sections(profile)
-    generated = tailor_resume(
-        master_resume=profile.master_resume_text,
-        job_title=title or "Software Engineer",
-        company=company or "Company",
-        job_description=description or "",
-        matched_skills=matched_skills,
-        missing_skills=missing_skills,
-        experience_blocks=profile.experience_blocks or [],
-        education=profile_sections.get("education") or [],
-    )
+    if profile.experience_blocks:
+        generated = build_master_resume_copy(
+            profile=profile,
+            profile_sections=profile_sections,
+            matched_skills=matched_skills,
+            missing_skills=missing_skills,
+        )
+    else:
+        generated = tailor_resume(
+            master_resume=profile.master_resume_text,
+            job_title=title or "Software Engineer",
+            company=company or "Company",
+            job_description=description or "",
+            matched_skills=matched_skills,
+            missing_skills=missing_skills,
+            experience_blocks=profile.experience_blocks or [],
+            education=profile_sections.get("education") or [],
+        )
 
     if payload.job_id:
         saved = upsert_tailored_resume(
@@ -1690,7 +1781,14 @@ def api_tailor_resume(payload: TailorResumePayload, session: Session = Depends(g
             target_hard_skills=target_hard,
             target_soft_skills=target_soft,
         )
-        response_data = serialize_tailored_resume(saved, education=profile_sections.get("education") or [])
+        response_data = serialize_tailored_resume(
+            saved,
+            education=profile_sections.get("education") or [],
+            projects=profile_sections.get("projects") or [],
+            profile_links=collect_profile_links(profile),
+            job_title=title or "",
+            job_description=description or "",
+        )
     else:
         ats = compute_resume_ats_score(
             str(generated.get("tailored_summary") or ""),
@@ -1724,8 +1822,16 @@ def get_job_tailored_resume(job_id: int, session: Session = Depends(get_session)
     if not record:
         raise HTTPException(status_code=404, detail=f"No tailored resume found for job {job_id}")
     profile = session.exec(select(UserProfile)).first()
-    edu = resolve_resume_sections(profile).get("education") if profile else None
-    return serialize_tailored_resume(record, education=edu)
+    sections = resolve_resume_sections(profile) if profile else {}
+    job = session.get(Job, job_id)
+    return serialize_tailored_resume(
+        record,
+        education=sections.get("education"),
+        projects=sections.get("projects"),
+        profile_links=collect_profile_links(profile),
+        job_title=job.title if job else (record.job_title or ""),
+        job_description=job.raw_description if job else "",
+    )
 
 
 @app.put("/api/resumes/{resume_id}")
@@ -1758,8 +1864,16 @@ def update_tailored_resume_endpoint(
         match_strategy_notes=payload.match_strategy_notes,
     )
     profile = session.exec(select(UserProfile)).first()
-    edu = resolve_resume_sections(profile).get("education") if profile else None
-    return serialize_tailored_resume(updated, education=edu)
+    sections = resolve_resume_sections(profile) if profile else {}
+    job = session.get(Job, updated.job_id) if updated.job_id else None
+    return serialize_tailored_resume(
+        updated,
+        education=sections.get("education"),
+        projects=sections.get("projects"),
+        profile_links=collect_profile_links(profile),
+        job_title=job.title if job else (updated.job_title or ""),
+        job_description=job.raw_description if job else "",
+    )
 
 
 @app.post("/api/resumes/{resume_id}/refine-bullet")
@@ -1897,13 +2011,17 @@ def save_master_resume(
     if payload.skill_categories is not None:
         from resume_normalizer import flatten_skill_categories, normalize_skill_categories
         raw_cats = [c.model_dump() for c in payload.skill_categories]
-        normalized_cats = normalize_skill_categories(raw_cats, max_categories=max(5, len(raw_cats)))
+        normalized_cats = normalize_skill_categories(
+            raw_cats, max_categories=max(5, len(raw_cats)), max_total_skills=80
+        )
         sections["skill_categories"] = normalized_cats
-        profile.skills = flatten_skill_categories(normalized_cats)
+        profile.skills = flatten_skill_categories(normalized_cats, max_skills=80)
     elif payload.skills is not None:
         from resume_normalizer import normalize_skill_categories
         profile.skills = deduplicate_skills(payload.skills)
-        sections["skill_categories"] = normalize_skill_categories(None, fallback_flat_skills=profile.skills)
+        sections["skill_categories"] = normalize_skill_categories(
+            None, fallback_flat_skills=profile.skills, max_total_skills=80
+        )
     if payload.experience_blocks is not None:
         profile.experience_blocks = [b.model_dump() for b in payload.experience_blocks]
 
