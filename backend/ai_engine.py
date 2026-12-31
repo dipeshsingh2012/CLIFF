@@ -171,6 +171,36 @@ def _safe_parse_json(raw_text: str) -> Optional[dict]:
     return None
 
 
+# Vertex AI Gemini standard pricing (USD per 1M tokens: (input_<=200k, output_<=200k, input_>200k, output_>200k))
+USD_TO_INR_RATE = float(os.getenv("USD_TO_INR_RATE", "86.0"))
+_GEMINI_PRICING_PER_1M: Dict[str, tuple[float, float, float, float]] = {
+    "gemini-3.1-pro": (2.00, 12.00, 4.00, 18.00),
+    "gemini-3-pro": (2.00, 12.00, 4.00, 18.00),
+    "gemini-3-flash": (0.50, 3.00, 0.50, 3.00),
+    "gemini-2.5-pro": (1.25, 10.00, 2.50, 15.00),
+    "gemini-2.5-flash-lite": (0.10, 0.40, 0.10, 0.40),
+    "gemini-2.5-flash": (0.30, 2.50, 0.30, 2.50),
+    "gemini-2.0-flash": (0.10, 0.40, 0.10, 0.40),
+}
+
+
+def estimate_token_cost_usd(model_name: str, prompt_tokens: int, output_tokens: int) -> float:
+    """Estimates Vertex AI Gemini USD cost from model name and input/output token counts."""
+    if not model_name or model_name == "heuristic":
+        return 0.0
+    m = model_name.lower().strip()
+    rates = None
+    for prefix, r in _GEMINI_PRICING_PER_1M.items():
+        if prefix in m:
+            rates = r
+            break
+    if rates is None:
+        rates = (1.25, 10.00, 2.50, 15.00) if "pro" in m else (0.30, 2.50, 0.30, 2.50)
+    in_rate, out_rate = (rates[2], rates[3]) if prompt_tokens > 200_000 else (rates[0], rates[1])
+    cost = (max(0, int(prompt_tokens)) * in_rate + max(0, int(output_tokens)) * out_rate) / 1_000_000.0
+    return round(cost, 6)
+
+
 def _extract_usage_counts(response: Any) -> tuple[int, int]:
     """Safely extracts (prompt_token_count, candidates_token_count) from a GenAI response."""
     usage = getattr(response, "usage_metadata", None)
@@ -282,6 +312,8 @@ def _call_llm_json_with_telemetry(
                             completion_tokens=cand_toks,
                             total_tokens=prompt_toks + cand_toks,
                         )
+                        est_cost_usd = estimate_token_cost_usd(model_name, prompt_toks, cand_toks)
+                        est_cost_inr = round(est_cost_usd * USD_TO_INR_RATE, 4)
                         telemetry = {
                             "model": model_name,
                             "requested_model": requested_model,
@@ -290,15 +322,18 @@ def _call_llm_json_with_telemetry(
                             "latency_ms": round(duration_ms, 1),
                             "prompt_token_count": prompt_toks,
                             "candidates_token_count": cand_toks,
+                            "estimated_cost_usd": est_cost_usd,
+                            "estimated_cost_inr": est_cost_inr,
                             "trace_id": span.trace_id,
                         }
                         logger.info(
-                            "[AI Engine] provider=vertex_gemini model=%s operation=%s duration_ms=%.1f prompt_tokens=%s cand_tokens=%s trace_id=%s",
+                            "[AI Engine] provider=vertex_gemini model=%s operation=%s duration_ms=%.1f prompt_tokens=%s cand_tokens=%s est_cost_inr=₹%.4f trace_id=%s",
                             model_name,
                             operation,
                             duration_ms,
                             prompt_toks,
                             cand_toks,
+                            est_cost_inr,
                             span.trace_id,
                         )
                         return parsed, telemetry
@@ -1412,20 +1447,38 @@ def _strip_metric_placeholders_from_experience(
     return cleaned
 
 
+def _norm_company_key(name: Any) -> str:
+    """Normalizes company names for delta matching (strips legal suffixes and punctuation)."""
+    raw = re.sub(r"[^a-z0-9\s]", " ", str(name or "").lower())
+    raw = re.sub(r"\b(?:inc|llc|ltd|limited|corp|corporation|pvt|private|india|co)\b", " ", raw)
+    return " ".join(raw.split())
+
+
 def _merge_suggested_experience(
     raw_suggested: Any,
     current_experience: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Patches Co-Pilot suggested_experience onto current_experience without ever dropping untouched roles."""
+    """Patches Co-Pilot delta (or full) suggested_experience onto current_experience without dropping untouched roles."""
     if not isinstance(raw_suggested, list) or not raw_suggested:
         return []
     merged: List[Dict[str, Any]] = [
         dict(e) for e in (current_experience or []) if isinstance(e, dict)
     ]
+    is_full_array = len(raw_suggested) == len(merged) and len(merged) > 0
 
     def _find_target_index(item: Dict[str, Any], fallback_idx: int) -> Optional[int]:
         comp = str(item.get("company") or "").strip().lower()
+        comp_norm = _norm_company_key(comp)
         role = str(item.get("role") or "").strip().lower()
+
+        # 1. Explicit role_index (verified compatible with company when provided)
+        raw_idx = item.get("role_index")
+        if isinstance(raw_idx, int) and 0 <= raw_idx < len(merged):
+            ex_comp_norm = _norm_company_key(merged[raw_idx].get("company"))
+            if not comp_norm or not ex_comp_norm or comp_norm == ex_comp_norm or comp_norm in ex_comp_norm or ex_comp_norm in comp_norm:
+                return raw_idx
+
+        # 2. Exact (company, role) or exact company
         if comp:
             for i, existing in enumerate(merged):
                 ex_comp = str(existing.get("company") or "").strip().lower()
@@ -1435,11 +1488,38 @@ def _merge_suggested_experience(
             for i, existing in enumerate(merged):
                 if str(existing.get("company") or "").strip().lower() == comp:
                     return i
-        if 0 <= fallback_idx < len(merged):
+
+        # 3. Fuzzy normalized company match (e.g. "HCA Healthcare Inc." -> "HCA Healthcare")
+        if comp_norm:
+            fuzzy_hits = [
+                i for i, existing in enumerate(merged)
+                if _norm_company_key(existing.get("company")) == comp_norm
+                or (len(comp_norm) >= 4 and (comp_norm in _norm_company_key(existing.get("company")) or _norm_company_key(existing.get("company")) in comp_norm))
+            ]
+            if len(fuzzy_hits) == 1:
+                return fuzzy_hits[0]
+            if len(fuzzy_hits) > 1 and role:
+                for i in fuzzy_hits:
+                    if str(merged[i].get("role") or "").strip().lower() == role:
+                        return i
+                return fuzzy_hits[0]
+
+        # 4. Unique exact role title match
+        if role:
+            role_hits = [
+                i for i, existing in enumerate(merged)
+                if str(existing.get("role") or "").strip().lower() == role
+            ]
+            if len(role_hits) == 1:
+                return role_hits[0]
+
+        # 5. Positional fallback ONLY when AI returned a full-length array (never overwrite role 0 on delta!)
+        if is_full_array and 0 <= fallback_idx < len(merged):
             return fallback_idx
         return None
 
     updated_any = False
+    matched_count = 0
     for idx, item in enumerate(raw_suggested):
         if not isinstance(item, dict):
             continue
@@ -1447,11 +1527,19 @@ def _merge_suggested_experience(
         if not bullets:
             continue
         target_idx = _find_target_index(item, idx)
+        if target_idx is None and merged:
+            logger.warning(
+                "[AI Engine] state=copilot_delta_unmatched role=%r company=%r role_index=%r",
+                item.get("role"),
+                item.get("company"),
+                item.get("role_index"),
+            )
+            continue
         base = merged[target_idx] if target_idx is not None else {}
         patched = {
             **base,
             "role": str(item.get("role") or base.get("role") or "").strip() or "Experience",
-            "company": str(item.get("company") or base.get("company") or "").strip(),
+            "company": str(base.get("company") or item.get("company") or "").strip(),
             "location": str(item.get("location") or base.get("location") or "").strip(),
             "start_date": str(item.get("start_date") or base.get("start_date") or "").strip(),
             "end_date": str(item.get("end_date") or base.get("end_date") or "").strip(),
@@ -1461,12 +1549,22 @@ def _merge_suggested_experience(
             "original_bullets": list(base.get("original_bullets") or item.get("original_bullets") or []),
             "skills_used": list(item.get("skills_used") or base.get("skills_used") or []),
         }
+        patched.pop("role_index", None)
+        patched.pop("bullet_items", None)
         if target_idx is not None:
             merged[target_idx] = patched
         else:
             merged.append(patched)
         updated_any = True
+        matched_count += 1
 
+    if updated_any:
+        logger.info(
+            "[AI Engine] state=copilot_delta_merged returned_roles=%s matched_roles=%s total_roles=%s",
+            len(raw_suggested),
+            matched_count,
+            len(merged),
+        )
     return merged if updated_any else []
 
 
@@ -1529,6 +1627,37 @@ def _heuristic_tailored_copilot_turn(
     }
 
 
+def _build_master_experience_extras(
+    current_experience: List[Dict[str, Any]],
+    experience_blocks: Optional[List[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    """Returns only Master Resume bullets/roles not already present in current_experience (zero duplication)."""
+    current_bullet_set = {
+        " ".join(str(b or "").split()).strip().lower()
+        for e in (current_experience or [])
+        if isinstance(e, dict)
+        for b in (e.get("bullets") or [])
+        if str(b or "").strip()
+    }
+    extras: List[Dict[str, Any]] = []
+    for e in (experience_blocks or []):
+        if not isinstance(e, dict):
+            continue
+        extra_bullets = [
+            str(b).strip()
+            for b in (e.get("bullets") or [])
+            if str(b or "").strip() and " ".join(str(b).split()).strip().lower() not in current_bullet_set
+        ]
+        if extra_bullets:
+            extras.append({
+                "role": e.get("role", ""),
+                "company": e.get("company", ""),
+                "period": e.get("period", ""),
+                "additional_master_bullets": extra_bullets,
+            })
+    return extras
+
+
 def copilot_tailored_resume_turn(
     messages: List[Dict[str, str]],
     focus_section: str,
@@ -1541,15 +1670,61 @@ def copilot_tailored_resume_turn(
     missing_keywords: List[str],
     profile_skills: List[str],
     experience_blocks: Optional[List[Dict[str, Any]]] = None,
+    master_sections: Optional[Dict[str, Any]] = None,
+    mode: str = "draft",
 ) -> Dict[str, Any]:
-    """Multi-turn job-aware Resume Studio Co-Pilot grounded in the candidate's real profile and live tailored draft."""
+    """Multi-turn job-aware Resume Studio Co-Pilot supporting compact Discuss mode and full-context Draft mode."""
     current_designation = _extract_current_designation(experience_blocks or current_experience)
     transcript = "\n".join(
         f"{'USER' if m.get('role') == 'user' else 'CO-PILOT'}: {str(m.get('content') or '').strip()}"
-        for m in messages[-12:]
+        for m in (messages or [])
     )
+
+    if mode == "discuss":
+        discuss_prompt = f"""
+You are CLIFF's Career Co-Pilot in lightweight DISCUSSION mode for "{job_title}" at "{company}".
+Answer the user's conceptual questions, clarify domain/technical terms from the JD, or help them think through whether they have truthful experience to cover a missing keyword.
+Do NOT fabricate experience and do NOT return resume JSON edits yet (the user will switch to Draft mode when ready to edit).
+
+Target Job Description:
+\"\"\"{job_description}\"\"\"
+
+Conversation:
+{transcript}
+
+Return STRICT JSON:
+{{
+  "assistant_message": "Clear, concise, practical answer or coaching response (2-5 sentences).",
+  "follow_up_questions": ["1-2 concise follow-up questions to help the candidate reflect on their real experience"]
+}}
+"""
+        result, telemetry = _call_llm_json_with_telemetry(discuss_prompt, operation="copilot_discuss_turn")
+        if result and isinstance(result, dict) and str(result.get("assistant_message") or "").strip():
+            prompt_toks = int(telemetry.get("prompt_token_count") or 0)
+            output_toks = int(telemetry.get("candidates_token_count") or 0)
+            return {
+                "assistant_message": str(result["assistant_message"]).strip(),
+                "suggested_summary": None,
+                "draft_summary": "",
+                "suggested_experience": None,
+                "suggested_skills": [],
+                "follow_up_questions": [str(q).strip() for q in (result.get("follow_up_questions") or []) if str(q).strip()][:3],
+                "model_name": telemetry.get("model") or "heuristic",
+                "trace_id": telemetry.get("trace_id") or "",
+                "token_usage": {
+                    "prompt_tokens": prompt_toks,
+                    "output_tokens": output_toks,
+                    "total_tokens": prompt_toks + output_toks,
+                    "prompt_chars": len(discuss_prompt),
+                    "estimated_cost_usd": float(telemetry.get("estimated_cost_usd") or 0.0),
+                    "estimated_cost_inr": float(telemetry.get("estimated_cost_inr") or 0.0),
+                    "mode": "discuss",
+                },
+            }
+
     compact_current_exp = [
         {
+            "role_index": idx,
             "role": e.get("role", ""),
             "company": e.get("company", ""),
             "start_date": e.get("start_date", ""),
@@ -1558,18 +1733,19 @@ def copilot_tailored_resume_turn(
             "period": e.get("period", ""),
             "bullets": list(e.get("bullets") or []),
         }
-        for e in (current_experience or [])
+        for idx, e in enumerate(current_experience or [])
         if isinstance(e, dict)
     ]
-    compact_master_exp = [
-        {
-            "role": e.get("role", ""),
-            "company": e.get("company", ""),
-            "period": e.get("period", ""),
-            "bullets": list(e.get("bullets") or []),
-        }
-        for e in (experience_blocks or [])
-        if isinstance(e, dict)
+    master_exp_extras = _build_master_experience_extras(current_experience, experience_blocks)
+    ms = master_sections or {}
+    master_summary = str(ms.get("summary") or "").strip()
+    master_projects = list(ms.get("projects") or [])
+    master_education = list(ms.get("education") or [])
+    master_certs = list(ms.get("certifications") or [])
+    master_languages = list(ms.get("languages") or [])
+    extra_profile_skills = [
+        s for s in (profile_skills or [])
+        if str(s).strip().lower() not in {str(h).strip().lower() for h in (highlighted_skills or [])}
     ]
     prompt = f"""
 You are CLIFF's Full-Resume Job Studio Co-Pilot helping a candidate refine their ENTIRE tailored resume (summary, experience bullets, and skills) for "{job_title}" at "{company}".
@@ -1580,28 +1756,35 @@ STRICT GROUNDING RULES:
 1. NEVER advise fabricating employers, dates, skills, or fake numbers/metrics.
 2. DESIGNATION RULE: In any `suggested_summary`, ALWAYS anchor on the candidate's ACTUAL current designation ("{current_designation}") — NEVER claim or copy "{job_title}" as the candidate's current title unless they already hold it.
 3. METRIC PLACEHOLDER REMOVAL: If the user says they do not have or do not remember specific metrics (or asks to remove `[X%]` / `[$X]` placeholders), rewrite those bullets cleanly in `suggested_experience` focusing on concrete technical scope, architecture, ownership, and qualitative impact — with ZERO `[X%]` placeholders and ZERO invented numbers.
-4. FULL-RESUME UPDATES: Inspect the CURRENT TAILORED EXPERIENCE DRAFT below. Whenever the user gives feedback about their roles/projects (e.g., which roles were hands-on vs management, removing placeholders, or adjusting bullets), return the COMPLETE updated `suggested_experience` array preserving each role's `role`, `company`, `start_date`, `end_date`, `is_current`, and `period`, with the revised `bullets`.
-5. Only include `suggested_skills` that are truthfully supported by the candidate's profile skills or existing experience blocks (including verified adjacent JD keywords the user explicitly asks to surface in existing roles, e.g., surfacing "data pipelines" from existing ETL pipelines or "API integrations" from existing API Gateway work). When the user requests keyword insertion, ALWAYS return the concrete revised `suggested_experience` and `suggested_skills` immediately so they can preview and save, alongside any optional clarifying `follow_up_questions`.
-6. Return `suggested_summary` as `null` if no summary change is needed; return `suggested_experience` as `null` if no experience bullet change is needed.
+4. DELTA-ONLY ROLE UPDATES (CRITICAL FOR SPEED & COST): Inspect the CURRENT TAILORED EXPERIENCE DRAFT below. Whenever the user gives feedback about their roles/projects, return **ONLY the modified role(s)** in `suggested_experience` (OMIT untouched roles — the backend merges them automatically!). For each modified role, include its exact `role_index`, `role`, `company`, and the complete revised `bullets` list for that role.
+5. STRICT NO-REMOVAL RULE: NEVER remove existing skills, bullets, or roles unless the user EXPLICITLY instructs you to remove them. If an `Unbacked Skills` quality check mentions removing unbacked claims, DO NOT remove any skills on your own — instead ask the user or weave truthful proof into actual `bullets` text. Keep `skills_to_remove` as `[]` unless the user explicitly asks to remove specific skills.
+6. NO HIDDEN METADATA SHORTCUTS: To back up or weave a skill into experience, you MUST edit the actual `bullets` text of the relevant role(s). Never leave `bullets` unchanged while claiming a skill was backed up in metadata.
+7. Only include `suggested_skills` that are truthfully supported by the candidate's profile skills or existing experience/project blocks (including verified adjacent JD keywords the user explicitly asks to surface in existing roles). Return `suggested_summary` as `null` if no summary change is needed; return `suggested_experience` as `null` if no experience bullet change is needed.
 
-Target Job Description (excerpt):
-\"\"\"{job_description[:5000]}\"\"\"
+Target Job Description (full):
+\"\"\"{job_description}\"\"\"
 
 === CURRENT TAILORED RESUME DRAFT (what the user is looking at right now) ===
 Current Tailored Summary:
-\"\"\"{current_summary[:2000]}\"\"\"
+\"\"\"{current_summary}\"\"\"
 
 Current Tailored Experience Draft (edit these roles/bullets when returning `suggested_experience`):
 {json.dumps(compact_current_exp, ensure_ascii=False)}
 
-Current Tailored Skills: {json.dumps(highlighted_skills[:60])}
-Missing ATS Keywords: {json.dumps(missing_keywords[:30])}
+Current Tailored Skills: {json.dumps(highlighted_skills)}
+Missing ATS Keywords: {json.dumps(missing_keywords)}
 
-=== CANDIDATE GROUND-TRUTH MASTER PROFILE ===
-Profile Skills: {json.dumps(profile_skills[:60])}
-Master Experience Blocks: {json.dumps(compact_master_exp, ensure_ascii=False)}
+=== ADDITIONAL MASTER RESUME CONTEXT (deduplicated against tailored draft) ===
+Master Summary (if different):
+\"\"\"{master_summary if master_summary != (current_summary or "").strip() else "(same as tailored)"}\"\"\"
+Additional Master Skills: {json.dumps(extra_profile_skills)}
+Additional Master Experience Bullets: {json.dumps(master_exp_extras, ensure_ascii=False)}
+Master Projects: {json.dumps(master_projects, ensure_ascii=False)}
+Education: {json.dumps(master_education, ensure_ascii=False)}
+Certifications: {json.dumps(master_certs, ensure_ascii=False)}
+Languages: {json.dumps(master_languages, ensure_ascii=False)}
 
-Conversation:
+Conversation (all turns):
 {transcript}
 
 Return STRICT JSON:
@@ -1610,17 +1793,14 @@ Return STRICT JSON:
   "suggested_summary": "Optional revised executive summary grounded in the candidate's real designation, or null.",
   "suggested_experience": [
     {{
-      "role": "Exact role title",
-      "company": "Exact company",
-      "start_date": "MMM YYYY",
-      "end_date": "MMM YYYY or Present",
-      "is_current": true,
-      "period": "MMM YYYY - Present",
-      "bullets": ["Revised grounded bullet 1", "Revised grounded bullet 2"],
-      "skills_used": ["Skill1"]
+      "role_index": 0,
+      "role": "Exact role title of MODIFIED role only",
+      "company": "Exact company of MODIFIED role only",
+      "bullets": ["Complete revised grounded bullets for THIS modified role only (weave skills into actual bullet text)"]
     }}
   ],
-  "suggested_skills": ["Optional truthful skills from candidate profile to add to this tailored resume"],
+  "suggested_skills": ["Optional NEW truthful skills to ADD to this tailored resume (omit skills already listed)"],
+  "skills_to_remove": ["STRICTLY EMPTY [] unless the user EXPLICITLY instructed removing specific skills"],
   "follow_up_questions": ["1-2 concise follow-up questions or next-step prompts"]
 }}
 """
@@ -1640,16 +1820,39 @@ Return STRICT JSON:
             for s in raw_skills
             if not allowed_lower or s.lower() in allowed_lower
         ][:15]
+        existing_lower = {
+            str(s).strip().lower(): str(s).strip()
+            for s in (highlighted_skills or [])
+            if isinstance(s, str) and s.strip()
+        }
+        raw_removals = [str(s).strip() for s in (result.get("skills_to_remove") or []) if str(s).strip()]
+        skills_to_remove = [
+            existing_lower[s.lower()]
+            for s in raw_removals
+            if s.lower() in existing_lower
+        ][:20]
         questions = [str(q).strip() for q in (result.get("follow_up_questions") or []) if str(q).strip()][:3]
         if msg:
+            prompt_toks = int(telemetry.get("prompt_token_count") or 0)
+            output_toks = int(telemetry.get("candidates_token_count") or 0)
             return {
                 "assistant_message": msg,
                 "suggested_summary": suggested_summary or None,
                 "draft_summary": suggested_summary,
                 "suggested_experience": suggested_experience or None,
                 "suggested_skills": grounded_skills,
+                "skills_to_remove": skills_to_remove,
                 "follow_up_questions": questions,
                 "model_name": telemetry.get("model") or "heuristic",
+                "trace_id": telemetry.get("trace_id") or "",
+                "token_usage": {
+                    "prompt_tokens": prompt_toks,
+                    "output_tokens": output_toks,
+                    "total_tokens": prompt_toks + output_toks,
+                    "prompt_chars": len(prompt),
+                    "estimated_cost_usd": float(telemetry.get("estimated_cost_usd") or 0.0),
+                    "estimated_cost_inr": float(telemetry.get("estimated_cost_inr") or 0.0),
+                },
             }
     logger.info("[ResumeCopilot] state=heuristic_fallback company=%s focus=%s", company, focus_section)
     fallback = _heuristic_tailored_copilot_turn(

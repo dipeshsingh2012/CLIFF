@@ -22,6 +22,7 @@ import docx
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, BackgroundTasks, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 from pydantic import BaseModel, ConfigDict, Field as PydanticField
 
@@ -30,6 +31,7 @@ from models import (
     Job,
     JobIntelligence,
     ResumeUploadTask,
+    SavedSkillBacklog,
     JobLearningModule,
     TailoredResume,
     CoverLetter,
@@ -45,6 +47,16 @@ from cover_letter_service import (
     update_cover_letter_content,
     upsert_cover_letter,
 )
+from promote_service import (
+    apply_promote_to_master,
+    compute_tailored_vs_master_diff,
+)
+from skill_backlog_service import (
+    _sanitize_links,
+    graduate_backlog_skill_to_master,
+    serialize_backlog_item,
+    upsert_skill_backlog,
+)
 from database import engine, create_db_and_tables, get_session
 from draft_pipeline import (
     DraftPipelineError,
@@ -52,12 +64,22 @@ from draft_pipeline import (
     draft_grounded_answer,
     record_draft_feedback,
 )
+from job_search_planner import (
+    JobSearchPlanRequest,
+    JobSearchPlanResponse,
+    JobSearchVertexError,
+    RankDiscoveredJobsRequest,
+    RankDiscoveredJobsResponse,
+    plan_job_search,
+    rank_discovered_jobs,
+)
 from resume_builder import (
     build_master_resume_copy,
     collect_profile_links,
     compute_resume_ats_score,
     upsert_tailored_resume,
     update_tailored_resume_content,
+    merge_copilot_threads,
     refine_and_persist_bullet,
     serialize_tailored_resume,
     build_resume_docx,
@@ -140,6 +162,7 @@ app = FastAPI(
 async def log_requests_middleware(request: Request, call_next):
     """ASGI request/response logging middleware recording latency, status, and correlation IDs."""
     req_id = request.headers.get("x-request-id", f"req_{uuid.uuid4().hex[:8]}")
+    request.state.request_id = req_id
     client_host = request.client.host if request.client else "unknown"
     method = request.method
     url_path = request.url.path
@@ -313,6 +336,9 @@ class JobCreatePayload(BaseModel):
     company_size: Optional[str] = ""
     company_industry: Optional[str] = ""
     hiring_manager: Optional[Dict[str, Any]] = None
+    apply_url: Optional[str] = ""
+    top_skills: Optional[List[str]] = None
+    company_reviews: Optional[Dict[str, Any]] = None
 
 
 class UrlIngestPayload(BaseModel):
@@ -491,23 +517,29 @@ class MasterSyncTextPayload(BaseModel):
 class MasterCoachMessagePayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     role: Literal["user", "assistant"]
-    content: str = PydanticField(min_length=2, max_length=6000)
+    content: str = PydanticField(min_length=1, max_length=20000)
 
 
 class MasterCoachChatPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    messages: List[MasterCoachMessagePayload] = PydanticField(min_length=1, max_length=30)
+    messages: List[MasterCoachMessagePayload] = PydanticField(min_length=1, max_length=40)
     target_section: Literal["experience", "project", "summary"] = "experience"
     current_draft: Optional[Dict[str, Any]] = None
 
 
 class ResumeCopilotPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    messages: List[MasterCoachMessagePayload] = PydanticField(min_length=1, max_length=20)
+    messages: List[MasterCoachMessagePayload] = PydanticField(min_length=1, max_length=40)
     focus_section: Literal["general", "summary", "experience", "skills"] = "general"
+    mode: Literal["discuss", "draft"] = "draft"
     current_summary: Optional[str] = PydanticField(default=None, max_length=4000)
     current_experience: Optional[List[TailoredExperienceItem]] = None
     current_skills: Optional[List[str]] = None
+
+
+class CopilotThreadsUpdatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    threads: Dict[str, Dict[str, Any]] = PydanticField(default_factory=dict)
 
 
 class MasterReviewPayload(BaseModel):
@@ -624,7 +656,10 @@ def format_job(job: Job) -> dict:
         "company_url": job.company_url or "",
         "company_size": job.company_size or "",
         "company_industry": job.company_industry or "",
-        "hiring_manager": job.hiring_manager or {}
+        "hiring_manager": job.hiring_manager or {},
+        "apply_url": job.apply_url or "",
+        "top_skills": job.top_skills or [],
+        "company_reviews": job.company_reviews or {},
     }
 
 
@@ -1151,31 +1186,104 @@ async def process_uploaded_resume(
 # --- 2. Job Pipeline Endpoints ---
 
 @app.post("/api/jobs/from-url")
-async def ingest_job_from_url(payload: UrlIngestPayload, session: Session = Depends(get_session)):
+async def ingest_job_from_url(payload: UrlIngestPayload, request: Request, session: Session = Depends(get_session)):
     """Fetches any job URL, parses out main content, extracts AI job intelligence, and optionally saves to pipeline."""
+    req_id = getattr(request.state, "request_id", "-")
     target_url = payload.url.strip()
     if not target_url or not (target_url.startswith("http://") or target_url.startswith("https://")):
-        logger.warning(f"[Jobs Ingest from URL] Rejected invalid URL: '{target_url}'")
+        logger.warning("[Jobs Ingest from URL] state=rejected request_id=%s url=%r reason=invalid_scheme", req_id, target_url)
         raise HTTPException(status_code=400, detail="Invalid URL. Must begin with http:// or https://")
 
     start_time = time.perf_counter()
-    logger.info(f"[Jobs Ingest from URL] Ingesting URL: {target_url} (auto_save={payload.auto_save})")
+    canonical_url = _canonicalize_job_url(target_url)
+    logger.info(
+        "[Jobs Ingest from URL] state=received request_id=%s auto_save=%s raw_url=%s canonical_url=%s",
+        req_id,
+        payload.auto_save,
+        target_url,
+        canonical_url,
+    )
 
+    scrape_start = time.perf_counter()
     try:
         scraped = await fetch_and_parse_url(target_url)
     except Exception as e:
-        logger.error(f"[Jobs Ingest from URL] Fetch failed for {target_url}: {e}", exc_info=True)
+        logger.exception("[Jobs Ingest from URL] state=scrape_failed request_id=%s url=%s error=%s", req_id, target_url, e)
         raise HTTPException(status_code=422, detail=f"Failed to fetch and parse URL: {str(e)}")
+    scrape_ms = (time.perf_counter() - scrape_start) * 1000.0
+    desc_preview = _norm_field(scraped["markdown_description"])[:140]
+    logger.info(
+        "[Jobs Ingest from URL] state=scraped request_id=%s scrape_ms=%.1f title=%r company=%r location=%r desc_len=%s desc_preview=%r",
+        req_id,
+        scrape_ms,
+        scraped["title"],
+        scraped["company"],
+        scraped.get("location", ""),
+        len(scraped["markdown_description"]),
+        desc_preview,
+    )
+
+    # Auto-save or update database
+    existing_job, match_kind = _find_existing_job_with_kind(session, canonical_url)
+    changed_fields = (
+        _get_changed_ingest_fields(
+            existing_job,
+            title=scraped["title"],
+            company=scraped["company"],
+            location=scraped.get("location") or existing_job.location,
+            raw_description=scraped["markdown_description"],
+        )
+        if existing_job
+        else []
+    )
+    logger.info(
+        "[Jobs Ingest from URL] state=lookup request_id=%s match=%s existing_job_id=%s changed_fields=%s",
+        req_id,
+        match_kind,
+        existing_job.id if existing_job else None,
+        changed_fields,
+    )
+    if existing_job:
+        existing_intel = session.exec(select(JobIntelligence).where(JobIntelligence.job_id == existing_job.id)).first()
+        if existing_intel and not changed_fields:
+            duration_ms = (time.perf_counter() - start_time) * 1000.0
+            logger.info(
+                "[Jobs Ingest from URL] state=idempotent_hit request_id=%s job_id=%s url=%s score=%s%% skipped_llm=true duration_ms=%.1f",
+                req_id,
+                existing_job.id,
+                canonical_url,
+                existing_job.match_score,
+                duration_ms,
+            )
+            return {
+                "success": True,
+                "action": "unchanged",
+                "scraped": scraped,
+                "intelligence": _serialize_existing_intelligence(existing_intel, existing_job.match_score),
+                "job": format_job(existing_job),
+            }
 
     profile = session.exec(select(UserProfile)).first()
     candidate_skills = profile.skills if profile else []
-    logger.info(f"[Jobs Ingest from URL] Page scraped: title='{scraped['title']}', company='{scraped['company']}', desc_len={len(scraped['markdown_description'])} chars. Analyzing with AI...")
-
+    ai_start = time.perf_counter()
     intel_data = parse_job_intelligence(
         raw_description=scraped["markdown_description"],
         title=scraped["title"],
         company=scraped["company"],
         candidate_skills=candidate_skills
+    )
+    ai_ms = (time.perf_counter() - ai_start) * 1000.0
+    logger.info(
+        "[Jobs Ingest from URL] state=ai_parsed request_id=%s ai_ms=%.1f candidate_skills=%s score=%s%% level=%r hard_skills=%s matched=%s missing=%s summary_preview=%r",
+        req_id,
+        ai_ms,
+        len(candidate_skills),
+        intel_data.get("match_score"),
+        intel_data.get("experience_level_required"),
+        intel_data.get("extracted_hard_skills", []),
+        intel_data.get("matched_skills", []),
+        intel_data.get("missing_skills", []),
+        _norm_field(intel_data.get("summary", ""))[:120],
     )
 
     if not payload.auto_save:
@@ -1188,8 +1296,6 @@ async def ingest_job_from_url(payload: UrlIngestPayload, session: Session = Depe
             "job": None
         }
 
-    # Auto-save or update database
-    existing_job = session.exec(select(Job).where(Job.url == target_url)).first()
     if existing_job:
         old_score = existing_job.match_score
         existing_job.title = scraped["title"]
@@ -1236,7 +1342,7 @@ async def ingest_job_from_url(payload: UrlIngestPayload, session: Session = Depe
             title=scraped["title"],
             company=scraped["company"],
             location=scraped.get("location", "Remote"),
-            url=target_url,
+            url=canonical_url,
             raw_description=scraped["markdown_description"],
             status="Saved",
             match_score=intel_data["match_score"],
@@ -1245,8 +1351,31 @@ async def ingest_job_from_url(payload: UrlIngestPayload, session: Session = Depe
             source="URL Scraper"
         )
         session.add(new_job)
-        session.commit()
-        session.refresh(new_job)
+        try:
+            session.commit()
+            session.refresh(new_job)
+        except IntegrityError:
+            session.rollback()
+            raced_job = _find_existing_job_by_url(session, canonical_url)
+            if not raced_job:
+                raise
+            raced_intel = session.exec(select(JobIntelligence).where(JobIntelligence.job_id == raced_job.id)).first()
+            logger.warning(
+                "[Jobs Ingest from URL] state=concurrent_insert_dedup url=%s job_id=%s",
+                canonical_url,
+                raced_job.id,
+            )
+            return {
+                "success": True,
+                "action": "unchanged",
+                "scraped": scraped,
+                "intelligence": (
+                    _serialize_existing_intelligence(raced_intel, raced_job.match_score)
+                    if raced_intel
+                    else intel_data
+                ),
+                "job": format_job(raced_job),
+            }
 
         intelligence = JobIntelligence(
             job_id=new_job.id,
@@ -1363,37 +1492,271 @@ def _canonicalize_job_url(raw_url: str) -> str:
         if host == "ats.rippling.com":
             path = re.sub(r"/(?:application|apply)/?$", "", parts.path, flags=re.IGNORECASE).rstrip("/")
             return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+        if host == "naukri.com" or host.endswith(".naukri.com"):
+            path = parts.path.rstrip("/")
+            return urlunsplit(("https", "www.naukri.com", path, "", ""))
     except Exception as exc:
         logger.warning("[Jobs Ingest] URL canonicalization fallback for url=%s error=%s", cleaned, exc)
     return cleaned
 
 
+def _extract_naukri_job_id(canonical_url: str) -> Optional[str]:
+    """Extracts the trailing numeric Naukri job ID from a canonical Naukri URL."""
+    parts = urlsplit(canonical_url)
+    host = (parts.hostname or "").lower()
+    if host != "www.naukri.com" and host != "naukri.com" and not host.endswith(".naukri.com"):
+        return None
+    match = re.search(r"-(\d{8,})$", parts.path.rstrip("/"))
+    return match.group(1) if match else None
+
+
+def _find_existing_job_with_kind(session: Session, canonical_url: str) -> tuple[Optional[Job], str]:
+    """Finds an existing Job by canonical URL or Naukri job ID, returning (job, match_kind)."""
+    existing = session.exec(select(Job).where(Job.url == canonical_url)).first()
+    if existing:
+        return existing, "exact_url"
+    naukri_id = _extract_naukri_job_id(canonical_url)
+    if naukri_id:
+        by_id = session.exec(
+            select(Job).where(Job.url.like(f"https://www.naukri.com/%-{naukri_id}"))
+        ).first()
+        if by_id:
+            return by_id, f"naukri_job_id:{naukri_id}"
+    return None, "none"
+
+
+def _find_existing_job_by_url(session: Session, canonical_url: str) -> Optional[Job]:
+    """Finds an existing Job by canonical URL, falling back to Naukri job-ID matching across slug changes."""
+    job, _ = _find_existing_job_with_kind(session, canonical_url)
+    return job
+
+
+def _norm_field(value: Optional[str]) -> str:
+    return " ".join((value or "").split()).strip()
+
+
+def _sanitize_http_url(raw: Optional[str]) -> str:
+    """Allows only http:// or https:// URLs with a valid hostname; drops unsafe schemes."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        parsed = urlsplit(cleaned)
+        if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
+            return cleaned
+    except Exception:
+        return ""
+    return ""
+
+
+def _sanitize_top_skills(raw: Optional[List[str]]) -> List[str]:
+    """Deduplicates and trims top skills listed on the job posting."""
+    seen = set()
+    cleaned: List[str] = []
+    for item in raw or []:
+        text = _norm_field(str(item))
+        if not text or len(text) > 60:
+            continue
+        key = text.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(text)
+        if len(cleaned) >= 25:
+            break
+    return cleaned
+
+
+def _sanitize_company_reviews(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Sanitizes company rating/review metadata and validates embedded URLs."""
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[str, Any] = {}
+    for key in ("rating", "review_count", "legal_name", "source"):
+        val = _norm_field(str(raw.get(key) or ""))
+        if val:
+            out[key] = val[:160]
+    for url_key in ("reviews_url", "website_url"):
+        safe_url = _sanitize_http_url(raw.get(url_key))
+        if safe_url:
+            out[url_key] = safe_url
+    return out
+
+
+def _get_changed_ingest_fields(
+    existing_job: Job,
+    *,
+    title: str,
+    company: str,
+    location: Optional[str],
+    raw_description: str,
+    salary_range: Optional[str] = None,
+    workplace_type: Optional[str] = None,
+    company_url: Optional[str] = None,
+    apply_url: Optional[str] = None,
+    top_skills: Optional[List[str]] = None,
+    company_reviews: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    """Returns the list of core job fields that changed relative to the stored Job record."""
+    changed: List[str] = []
+    if _norm_field(existing_job.title) != _norm_field(title):
+        changed.append("title")
+    if _norm_field(existing_job.company) != _norm_field(company):
+        changed.append("company")
+    if _norm_field(existing_job.raw_description) != _norm_field(raw_description):
+        changed.append("raw_description")
+    if location and _norm_field(existing_job.location) != _norm_field(location):
+        changed.append("location")
+    if salary_range and _norm_field(existing_job.salary_range) != _norm_field(salary_range):
+        changed.append("salary_range")
+    if workplace_type and _norm_field(existing_job.workplace_type) != _norm_field(workplace_type):
+        changed.append("workplace_type")
+    if company_url and _norm_field(existing_job.company_url) != _norm_field(company_url):
+        changed.append("company_url")
+    if apply_url and _norm_field(existing_job.apply_url) != _norm_field(apply_url):
+        changed.append("apply_url")
+    if top_skills and (existing_job.top_skills or []) != top_skills:
+        changed.append("top_skills")
+    if company_reviews and (existing_job.company_reviews or {}) != company_reviews:
+        changed.append("company_reviews")
+    return changed
+
+
+def _is_job_ingest_unchanged(
+    existing_job: Job,
+    *,
+    title: str,
+    company: str,
+    location: Optional[str],
+    raw_description: str,
+    salary_range: Optional[str] = None,
+    workplace_type: Optional[str] = None,
+) -> bool:
+    """Returns True when an incoming ingest carries the same core job content as the stored record."""
+    return not _get_changed_ingest_fields(
+        existing_job,
+        title=title,
+        company=company,
+        location=location,
+        raw_description=raw_description,
+        salary_range=salary_range,
+        workplace_type=workplace_type,
+    )
+
+
+def _serialize_existing_intelligence(intel: JobIntelligence, match_score: int) -> Dict[str, Any]:
+    """Serializes stored JobIntelligence into the same response shape as parse_job_intelligence."""
+    return {
+        "extracted_hard_skills": intel.extracted_hard_skills or [],
+        "extracted_soft_skills": intel.extracted_soft_skills or [],
+        "experience_level_required": intel.experience_level_required or "Mid-Senior",
+        "missing_skills": intel.missing_skills or [],
+        "matched_skills": intel.matched_skills or [],
+        "summary": intel.summary or "",
+        "role_responsibilities": intel.role_responsibilities or [],
+        "match_score": match_score,
+    }
+
+
 @app.post("/api/jobs")
-def create_or_ingest_job(payload: JobCreatePayload, session: Session = Depends(get_session)):
+def create_or_ingest_job(payload: JobCreatePayload, request: Request, session: Session = Depends(get_session)):
     """Ingests or updates a job application, extracting skills and calculating match scores."""
     start_time = time.perf_counter()
-    canonical_url = _canonicalize_job_url(payload.url)
+    req_id = getattr(request.state, "request_id", "-")
+    raw_url = payload.url
+    canonical_url = _canonicalize_job_url(raw_url)
     payload.url = canonical_url
+    safe_company_url = _sanitize_http_url(payload.company_url)
+    safe_apply_url = _sanitize_http_url(payload.apply_url)
+    safe_top_skills = _sanitize_top_skills(payload.top_skills)
+    safe_company_reviews = _sanitize_company_reviews(payload.company_reviews)
+    desc_preview = _norm_field(payload.raw_description)[:140]
     logger.info(
-        "[Jobs Ingest] Ingesting '%s' @ '%s' (url=%s, source=%s, status=%s)",
+        "[Jobs Ingest] state=received request_id=%s source=%s title=%r company=%r location=%r salary=%r workplace=%r posted=%r top_skills=%s has_apply_url=%s has_reviews=%s desc_len=%s desc_preview=%r raw_url=%s canonical_url=%s",
+        req_id,
+        payload.source,
         payload.title,
         payload.company,
+        payload.location,
+        payload.salary_range,
+        payload.workplace_type,
+        payload.posted_date,
+        len(safe_top_skills),
+        bool(safe_apply_url),
+        bool(safe_company_reviews),
+        len(payload.raw_description or ""),
+        desc_preview,
+        raw_url,
         canonical_url,
-        payload.source,
-        payload.status,
     )
+
+    existing_job = _find_existing_job_by_url(session, canonical_url)
+    match_kind = "none"
+    if existing_job:
+        match_kind = "exact_url" if existing_job.url == canonical_url else f"naukri_job_id:{_extract_naukri_job_id(canonical_url)}"
+    changed_fields = (
+        _get_changed_ingest_fields(
+            existing_job,
+            title=payload.title,
+            company=payload.company,
+            location=payload.location,
+            raw_description=payload.raw_description,
+            salary_range=payload.salary_range,
+            workplace_type=payload.workplace_type,
+            company_url=safe_company_url,
+            apply_url=safe_apply_url,
+            top_skills=safe_top_skills,
+            company_reviews=safe_company_reviews,
+        )
+        if existing_job
+        else []
+    )
+    logger.info(
+        "[Jobs Ingest] state=lookup request_id=%s match=%s existing_job_id=%s changed_fields=%s",
+        req_id,
+        match_kind,
+        existing_job.id if existing_job else None,
+        changed_fields,
+    )
+    if existing_job:
+        existing_intel = session.exec(select(JobIntelligence).where(JobIntelligence.job_id == existing_job.id)).first()
+        if existing_intel and not changed_fields:
+            duration_ms = (time.perf_counter() - start_time) * 1000.0
+            logger.info(
+                "[Jobs Ingest] state=idempotent_hit request_id=%s job_id=%s url=%s score=%s%% skipped_llm=true duration_ms=%.1f",
+                req_id,
+                existing_job.id,
+                canonical_url,
+                existing_job.match_score,
+                duration_ms,
+            )
+            return {
+                "job": format_job(existing_job),
+                "intelligence": _serialize_existing_intelligence(existing_intel, existing_job.match_score),
+                "action": "unchanged",
+            }
 
     profile = session.exec(select(UserProfile)).first()
     candidate_skills = profile.skills if profile else []
-    logger.info("[Jobs Ingest] Comparing requirements against candidate skills (%s skills)...", len(candidate_skills))
-
-    existing_job = session.exec(select(Job).where(Job.url == canonical_url)).first()
-
+    ai_start = time.perf_counter()
     intel_data = parse_job_intelligence(
         raw_description=payload.raw_description,
         title=payload.title,
         company=payload.company,
         candidate_skills=candidate_skills
+    )
+    ai_ms = (time.perf_counter() - ai_start) * 1000.0
+    logger.info(
+        "[Jobs Ingest] state=ai_parsed request_id=%s ai_ms=%.1f candidate_skills=%s score=%s%% level=%r hard_skills=%s matched=%s missing=%s resp_count=%s summary_preview=%r",
+        req_id,
+        ai_ms,
+        len(candidate_skills),
+        intel_data.get("match_score"),
+        intel_data.get("experience_level_required"),
+        intel_data.get("extracted_hard_skills", []),
+        intel_data.get("matched_skills", []),
+        intel_data.get("missing_skills", []),
+        len(intel_data.get("role_responsibilities", [])),
+        _norm_field(intel_data.get("summary", ""))[:120],
     )
 
     if existing_job:
@@ -1419,10 +1782,13 @@ def create_or_ingest_job(payload: JobCreatePayload, session: Session = Depends(g
         if payload.applicant_count: existing_job.applicant_count = payload.applicant_count
         if payload.posted_date: existing_job.posted_date = payload.posted_date
         if payload.company_logo: existing_job.company_logo = payload.company_logo
-        if payload.company_url: existing_job.company_url = payload.company_url
+        if safe_company_url: existing_job.company_url = safe_company_url
         if payload.company_size: existing_job.company_size = payload.company_size
         if payload.company_industry: existing_job.company_industry = payload.company_industry
         if payload.hiring_manager: existing_job.hiring_manager = payload.hiring_manager
+        if safe_apply_url: existing_job.apply_url = safe_apply_url
+        if safe_top_skills: existing_job.top_skills = safe_top_skills
+        if safe_company_reviews: existing_job.company_reviews = safe_company_reviews
 
         session.add(existing_job)
         session.commit()
@@ -1475,14 +1841,38 @@ def create_or_ingest_job(payload: JobCreatePayload, session: Session = Depends(g
         applicant_count=payload.applicant_count or "",
         posted_date=payload.posted_date or "",
         company_logo=payload.company_logo or "",
-        company_url=payload.company_url or "",
+        company_url=safe_company_url,
         company_size=payload.company_size or "",
         company_industry=payload.company_industry or "",
-        hiring_manager=payload.hiring_manager or {}
+        hiring_manager=payload.hiring_manager or {},
+        apply_url=safe_apply_url,
+        top_skills=safe_top_skills,
+        company_reviews=safe_company_reviews,
     )
     session.add(job)
-    session.commit()
-    session.refresh(job)
+    try:
+        session.commit()
+        session.refresh(job)
+    except IntegrityError:
+        session.rollback()
+        raced_job = _find_existing_job_by_url(session, canonical_url)
+        if not raced_job:
+            raise
+        raced_intel = session.exec(select(JobIntelligence).where(JobIntelligence.job_id == raced_job.id)).first()
+        logger.warning(
+            "[Jobs Ingest] state=concurrent_insert_dedup url=%s job_id=%s",
+            canonical_url,
+            raced_job.id,
+        )
+        return {
+            "job": format_job(raced_job),
+            "intelligence": (
+                _serialize_existing_intelligence(raced_intel, raced_job.match_score)
+                if raced_intel
+                else intel_data
+            ),
+            "action": "unchanged",
+        }
 
     intelligence = JobIntelligence(
         job_id=job.id,
@@ -1578,6 +1968,7 @@ def get_job_gap_opportunities(
     session: Session = Depends(get_session),
 ):
     """Analyzes a job's missing skills against the existing Master Resume without inventing projects."""
+    start_time = time.perf_counter()
     job = session.get(Job, job_id)
     if not job:
         logger.warning("[Gap Opportunities] state=not_found job_id=%s", job_id)
@@ -1619,7 +2010,9 @@ def get_job_gap_opportunities(
         logger.error("[Gap Opportunities] state=vertex_error job_id=%s error=%s", job_id, exc)
         raise HTTPException(status_code=502, detail=f"Gap opportunity analysis failed: {exc}")
 
-    return {"job_id": job.id, **analysis}
+    duration_ms = round((time.perf_counter() - start_time) * 1000.0, 1)
+    logger.info("[Gap Opportunities] state=completed job_id=%s duration_ms=%.1f", job_id, duration_ms)
+    return {"job_id": job.id, "duration_ms": duration_ms, **analysis}
 
 
 @app.put("/api/jobs/{job_id}/status")
@@ -1706,9 +2099,80 @@ def api_parse_job(payload: ParseJobPayload, session: Session = Depends(get_sessi
         company=payload.company or "",
         candidate_skills=skills
     )
-    duration_ms = (time.perf_counter() - start_time) * 1000.0
+    duration_ms = round((time.perf_counter() - start_time) * 1000.0, 1)
     logger.info(f"[AI Parse Job] Completed in {duration_ms:.1f}ms: score={result.get('match_score')}%, hard_skills={len(result.get('extracted_hard_skills', []))}, matched={len(result.get('matched_skills', []))}")
-    return result
+    return {**result, "duration_ms": duration_ms}
+
+
+def _build_profile_search_context(session: Session) -> Optional[Dict[str, Any]]:
+    profile = session.exec(select(UserProfile)).first()
+    if not profile:
+        return None
+    sections = profile.resume_sections if isinstance(profile.resume_sections, dict) else {}
+    summary = str(sections.get("summary") or profile.master_resume_text or "")[:300]
+    return {
+        "name": profile.full_name,
+        "location": profile.location,
+        "skills": profile.skills or [],
+        "summary": summary,
+    }
+
+
+@app.post("/api/ai/plan-job-search", response_model=JobSearchPlanResponse)
+def api_plan_job_search(
+    payload: JobSearchPlanRequest,
+    request: Request,
+    session: Session = Depends(get_session),
+):
+    """Translates natural-language job discovery prompts into multi-site search plans."""
+    req_id = getattr(request.state, "request_id", "-")
+    profile_ctx = _build_profile_search_context(session) if payload.use_profile_context else None
+    try:
+        return plan_job_search(payload, profile_context=profile_ctx, request_id=req_id)
+    except JobSearchVertexError as exc:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": "vertex_error",
+                "provider": "vertex_error",
+                "requested_model": exc.requested_model,
+                "detail": exc.detail,
+            },
+        )
+
+
+@app.post("/api/ai/rank-discovered-jobs", response_model=RankDiscoveredJobsResponse)
+def api_rank_discovered_jobs(
+    payload: RankDiscoveredJobsRequest,
+    request: Request,
+    session: Session = Depends(get_session),
+):
+    """Ranks discovered job cards against user intent and marks already-tracked URLs."""
+    req_id = getattr(request.state, "request_id", "-")
+    profile_ctx = _build_profile_search_context(session) if payload.use_profile_context else None
+    existing_urls = {
+        _canonicalize_job_url(url)
+        for url in session.exec(select(Job.url)).all()
+        if url
+    }
+    try:
+        return rank_discovered_jobs(
+            payload,
+            canonicalize_url=_canonicalize_job_url,
+            existing_canonical_urls=existing_urls,
+            profile_context=profile_ctx,
+            request_id=req_id,
+        )
+    except JobSearchVertexError as exc:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": "vertex_error",
+                "provider": "vertex_error",
+                "requested_model": exc.requested_model,
+                "detail": exc.detail,
+            },
+        )
 
 
 @app.post("/api/ai/tailor-resume")
@@ -1805,14 +2269,14 @@ def api_tailor_resume(payload: TailorResumePayload, session: Session = Depends(g
             "missing_keywords": ats["missing_keywords"],
         }
 
-    duration_ms = (time.perf_counter() - start_time) * 1000.0
+    duration_ms = round((time.perf_counter() - start_time) * 1000.0, 1)
     logger.info(
         "[AI Tailor Resume] Completed in %.1fms (job_id=%s, ats=%s)",
         duration_ms,
         payload.job_id,
         response_data.get("tailored_match_score"),
     )
-    return response_data
+    return {**response_data, "duration_ms": duration_ms}
 
 
 @app.get("/api/jobs/{job_id}/tailored-resume")
@@ -1906,17 +2370,34 @@ def api_tailored_resume_copilot(
     session: Session = Depends(get_session),
 ):
     """Multi-turn job-aware Resume Studio Co-Pilot grounded in the target JD and candidate profile."""
+    start_time = time.perf_counter()
     record = session.get(TailoredResume, resume_id)
     if not record:
         logger.warning("[ResumeCopilot] state=not_found resume_id=%s", resume_id)
         raise HTTPException(status_code=404, detail=f"Tailored resume {resume_id} not found")
     job = session.get(Job, record.job_id) if record.job_id else None
+    intel = (
+        session.exec(select(JobIntelligence).where(JobIntelligence.job_id == record.job_id)).first()
+        if record.job_id
+        else None
+    )
     profile = _get_or_init_profile(session)
     exp_list = (
         [e.model_dump() for e in payload.current_experience]
         if payload.current_experience is not None
         else list(record.tailored_experience or [])
     )
+    merged_missing_keywords: List[str] = []
+    seen_missing: set[str] = set()
+    for kw in (
+        *(record.missing_keywords or []),
+        *((intel.missing_skills or []) if intel else []),
+        *((intel.extracted_hard_skills or []) if intel else []),
+    ):
+        clean_kw = str(kw or "").strip()
+        if clean_kw and clean_kw.lower() not in seen_missing:
+            seen_missing.add(clean_kw.lower())
+            merged_missing_keywords.append(clean_kw)
     result = copilot_tailored_resume_turn(
         messages=[m.model_dump() for m in payload.messages],
         focus_section=payload.focus_section,
@@ -1926,21 +2407,46 @@ def api_tailored_resume_copilot(
         current_summary=payload.current_summary if payload.current_summary is not None else (record.tailored_summary or ""),
         current_experience=exp_list,
         highlighted_skills=payload.current_skills if payload.current_skills is not None else list(record.highlighted_skills or []),
-        missing_keywords=list(record.missing_keywords or []),
+        missing_keywords=merged_missing_keywords,
         profile_skills=list(profile.skills or []),
         experience_blocks=list(profile.experience_blocks or []),
+        master_sections=resolve_resume_sections(profile),
+        mode=payload.mode,
     )
+    duration_ms = round((time.perf_counter() - start_time) * 1000.0, 1)
+    tok = result.get("token_usage") or {}
     logger.info(
-        "[ResumeCopilot] state=completed resume_id=%s job_id=%s focus=%s turns=%s has_summary=%s exp_blocks=%s skills=%s",
+        "[ResumeCopilot] state=completed resume_id=%s job_id=%s mode=%s focus=%s turns=%s duration_ms=%.1f prompt_tokens=%s output_tokens=%s est_cost_inr=₹%.4f prompt_chars=%s has_summary=%s exp_blocks=%s skills=%s",
         resume_id,
         record.job_id,
+        payload.mode,
         payload.focus_section,
         len(payload.messages),
+        duration_ms,
+        tok.get("prompt_tokens", 0),
+        tok.get("output_tokens", 0),
+        float(tok.get("estimated_cost_inr") or 0.0),
+        tok.get("prompt_chars", 0),
         bool(result.get("suggested_summary")),
         len(result.get("suggested_experience") or []),
         len(result.get("suggested_skills") or []),
     )
-    return result
+    return {**result, "duration_ms": duration_ms}
+
+
+@app.put("/api/resumes/{resume_id}/copilot-threads")
+def api_update_resume_copilot_threads(
+    resume_id: int,
+    payload: CopilotThreadsUpdatePayload,
+    session: Session = Depends(get_session),
+):
+    """Merge-upserts persisted Co-Pilot chat threads (Keyword & Quality Check) for a tailored resume."""
+    record = session.get(TailoredResume, resume_id)
+    if not record:
+        logger.warning("[ResumeCopilot] state=threads_not_found resume_id=%s", resume_id)
+        raise HTTPException(status_code=404, detail=f"Tailored resume {resume_id} not found")
+    merged = merge_copilot_threads(session, record, payload.threads)
+    return {"resume_id": resume_id, "copilot_threads": merged}
 
 
 @app.get("/api/resumes/{resume_id}/export")
@@ -2090,6 +2596,7 @@ def api_coach_master_resume(
     session: Session = Depends(get_session),
 ):
     """Multi-turn conversational AI Resume Coach: drafts style-matched bullets and asks follow-up questions."""
+    start_time = time.perf_counter()
     profile = _get_or_init_profile(session)
     sections = resolve_resume_sections(profile)
     exemplars = extract_style_exemplars(profile)
@@ -2102,15 +2609,17 @@ def api_coach_master_resume(
         existing_experience=list(profile.experience_blocks or []),
         existing_summary=str(sections.get("summary") or ""),
     )
+    duration_ms = round((time.perf_counter() - start_time) * 1000.0, 1)
     bullets_count = len((result.get("updated_draft") or {}).get("bullets") or [])
     logger.info(
-        "[MasterResume] state=coach_turn turns=%s target=%s bullets=%s questions=%s",
+        "[MasterResume] state=coach_turn turns=%s target=%s duration_ms=%.1f bullets=%s questions=%s",
         len(payload.messages),
         payload.target_section,
+        duration_ms,
         bullets_count,
         len(result.get("follow_up_questions") or []),
     )
-    return result
+    return {**result, "duration_ms": duration_ms}
 
 
 @app.post("/api/master-resume/review")
@@ -2119,6 +2628,7 @@ def api_review_master_resume(
     session: Session = Depends(get_session),
 ):
     """Audits the full Master Resume for timeline/date overlaps, summary alignment, skills, and style."""
+    start_time = time.perf_counter()
     profile = _get_or_init_profile(session)
     sections = resolve_resume_sections(profile)
     summary = payload.summary if payload.summary is not None else sections.get("summary", "")
@@ -2136,13 +2646,15 @@ def api_review_master_resume(
         experience_blocks=exp_blocks,
         deterministic_issues=det_issues,
     )
+    duration_ms = round((time.perf_counter() - start_time) * 1000.0, 1)
     logger.info(
-        "[MasterResume] state=reviewed profile_id=%s score=%s issues=%s",
+        "[MasterResume] state=reviewed profile_id=%s score=%s issues=%s duration_ms=%.1f",
         profile.id,
         review["overall_score"],
         len(review["issues"]),
+        duration_ms,
     )
-    return review
+    return {**review, "duration_ms": duration_ms}
 
 
 @app.post("/api/master-resume/intake-notes")
@@ -2380,7 +2892,7 @@ def api_cover_letter(payload: CoverLetterPayload, session: Session = Depends(get
         tone=resolved_tone,
         hiring_manager=hiring_manager
     )
-    duration_ms = (time.perf_counter() - start_time) * 1000.0
+    duration_ms = round((time.perf_counter() - start_time) * 1000.0, 1)
     letter_words = len(result.get("cover_letter", "").split())
     email_words = len(result.get("recruiter_dm", "").split())
     logger.info(f"[AI Cover Letter] Completed in {duration_ms:.1f}ms: cover_letter={letter_words} words, recruiter_dm={email_words} words.")
@@ -2394,8 +2906,8 @@ def api_cover_letter(payload: CoverLetterPayload, session: Session = Depends(get
             tone=resolved_tone,
             generated=result,
         )
-        return serialize_cover_letter(saved)
-    return result
+        return {**serialize_cover_letter(saved), "duration_ms": duration_ms}
+    return {**result, "duration_ms": duration_ms}
 
 
 @app.get("/api/jobs/{job_id}/cover-letter")
@@ -2560,7 +3072,7 @@ def api_draft_answer(payload: DraftAnswerPayload, session: Session = Depends(get
             },
         )
 
-    duration_ms = (time.perf_counter() - start_time) * 1000.0
+    duration_ms = round((time.perf_counter() - start_time) * 1000.0, 1)
     logger.info(
         "[AI Draft Answer] trace_id=%s duration_ms=%.1f jd_source=%s jd_chars=%s quality=%s",
         result.get("trace_id"),
@@ -2569,7 +3081,7 @@ def api_draft_answer(payload: DraftAnswerPayload, session: Session = Depends(get
         len(jd_text),
         payload.quality_mode,
     )
-    return result
+    return {**result, "duration_ms": duration_ms}
 
 
 @app.post("/api/logs/{trace_id}/feedback")
@@ -2630,10 +3142,10 @@ def api_learning_roadmap(payload: LearningRoadmapPayload, session: Session = Dep
         company=company,
         raw_description=raw_description
     )
-    duration_ms = (time.perf_counter() - start_time) * 1000.0
+    duration_ms = round((time.perf_counter() - start_time) * 1000.0, 1)
     topics_count = len(result.get("key_topics", []))
     logger.info(f"[AI Roadmap] Completed in {duration_ms:.1f}ms: generated {topics_count} topic modules.")
-    return result
+    return {**result, "duration_ms": duration_ms}
 
 
 # --- 4. CLIFF Academy / Mini-LMS Endpoints ---
@@ -2701,7 +3213,7 @@ def generate_lms_track(job_id: int, session: Session = Depends(get_session)):
 
     modules = session.exec(select(JobLearningModule).where(JobLearningModule.job_id == job.id)).all()
     mastered_count = sum(1 for m in modules if m.status == "MASTERED")
-    duration_ms = (time.perf_counter() - start_time) * 1000.0
+    duration_ms = round((time.perf_counter() - start_time) * 1000.0, 1)
     logger.info(f"[LMS Track] Track synthesis complete in {duration_ms:.1f}ms: total_modules={len(modules)} ({new_created_count} newly created, {mastered_count} mastered)")
     return {
         "job_id": job.id,
@@ -2709,7 +3221,8 @@ def generate_lms_track(job_id: int, session: Session = Depends(get_session)):
         "role": job.title,
         "total_modules": len(modules),
         "mastered_modules": mastered_count,
-        "modules": [m.model_dump() for m in modules]
+        "modules": [m.model_dump() for m in modules],
+        "duration_ms": duration_ms,
     }
 
 
@@ -2848,3 +3361,187 @@ def graduate_lms_skill(module_id: int, background_tasks: BackgroundTasks, sessio
         "graduated_skill": skill_to_add,
         "all_skills": profile.skills
     }
+
+
+# --- 5. Promote to Master & Skill Reading List Endpoints ---
+
+class PromotedBulletItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    master_exp_index: int
+    tailored_exp_index: int
+    tailored_bullet_index: int
+    master_bullet_index: Optional[int] = None
+    mode: Literal["replace", "append"] = "replace"
+
+
+class PromotedSkillItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    skill: str = PydanticField(min_length=1, max_length=80)
+    category: Optional[str] = "Core Skills"
+
+
+class PromoteToMasterPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    promote_summary: bool = False
+    promoted_bullets: List[PromotedBulletItem] = []
+    promoted_skills: List[PromotedSkillItem] = []
+
+
+class SkillBacklogReferenceLink(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    label: Optional[str] = ""
+    url: str = PydanticField(min_length=1, max_length=500)
+
+
+class SkillBacklogSourceJob(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    job_id: Optional[int] = None
+    title: Optional[str] = ""
+    company: Optional[str] = ""
+    url: Optional[str] = ""
+
+
+class SkillBacklogCreatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    skill: str = PydanticField(min_length=1, max_length=80)
+    category: Optional[str] = ""
+    drop_reason: Optional[str] = ""
+    jd_excerpt: Optional[str] = ""
+    notes: Optional[str] = ""
+    reference_links: Optional[List[SkillBacklogReferenceLink]] = None
+    source_job: Optional[SkillBacklogSourceJob] = None
+
+
+class SkillBacklogUpdatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: Optional[Literal["TO_READ", "LEARNING", "LEARNED"]] = None
+    category: Optional[str] = None
+    drop_reason: Optional[str] = None
+    notes: Optional[str] = None
+    reference_links: Optional[List[SkillBacklogReferenceLink]] = None
+
+
+@app.get("/api/resumes/{resume_id}/master-diff")
+def api_get_tailored_master_diff(resume_id: int, session: Session = Depends(get_session)):
+    """Computes selective diff between a TailoredResume and the Master Resume."""
+    record = session.get(TailoredResume, resume_id)
+    if not record:
+        raise HTTPException(status_code=404, detail=f"Tailored resume {resume_id} not found")
+    profile = _get_or_init_profile(session)
+    return compute_tailored_vs_master_diff(profile, record)
+
+
+@app.post("/api/resumes/{resume_id}/promote-to-master")
+def api_promote_tailored_to_master(
+    resume_id: int,
+    payload: PromoteToMasterPayload,
+    session: Session = Depends(get_session),
+):
+    """Selectively propagates improved tailored summary, bullets, and skills to Master Resume."""
+    record = session.get(TailoredResume, resume_id)
+    if not record:
+        raise HTTPException(status_code=404, detail=f"Tailored resume {resume_id} not found")
+    profile = _get_or_init_profile(session)
+    outcome = apply_promote_to_master(
+        session=session,
+        profile=profile,
+        record=record,
+        promote_summary=payload.promote_summary,
+        promoted_bullets=[b.model_dump() for b in payload.promoted_bullets],
+        promoted_skills=[s.model_dump() for s in payload.promoted_skills],
+    )
+    sections = resolve_resume_sections(profile)
+    job = session.get(Job, record.job_id) if record.job_id else None
+    serialized = serialize_tailored_resume(
+        record,
+        education=sections.get("education"),
+        projects=sections.get("projects"),
+        profile_links=collect_profile_links(profile),
+        job_title=job.title if job else record.job_title,
+        job_description=job.raw_description if job else "",
+    )
+    return {**outcome, "resume": serialized}
+
+
+@app.get("/api/skill-backlog")
+def api_list_skill_backlog(
+    status: Optional[str] = None,
+    session: Session = Depends(get_session),
+):
+    """Lists saved dropped/deferred skills for the CLIFF Academy Reading List."""
+    stmt = select(SavedSkillBacklog)
+    if status and status.upper() in {"TO_READ", "LEARNING", "LEARNED"}:
+        stmt = stmt.where(SavedSkillBacklog.status == status.upper())
+    items = session.exec(stmt).all()
+    items.sort(
+        key=lambda r: (len(r.seen_in_jobs or []), r.updated_at or datetime.min.replace(tzinfo=timezone.utc)),
+        reverse=True,
+    )
+    return {"items": [serialize_backlog_item(i) for i in items], "total": len(items)}
+
+
+@app.post("/api/skill-backlog")
+def api_save_skill_backlog(
+    payload: SkillBacklogCreatePayload,
+    session: Session = Depends(get_session),
+):
+    """Idempotently saves a dropped or deferred skill with job provenance and study metadata."""
+    item, action = upsert_skill_backlog(
+        session=session,
+        skill=payload.skill,
+        category=payload.category or "",
+        drop_reason=payload.drop_reason or "",
+        jd_excerpt=payload.jd_excerpt or "",
+        notes=payload.notes or "",
+        reference_links=[l.model_dump() for l in (payload.reference_links or [])],
+        source_job=payload.source_job.model_dump() if payload.source_job else None,
+    )
+    return {"action": action, "item": serialize_backlog_item(item)}
+
+
+@app.put("/api/skill-backlog/{item_id}")
+def api_update_skill_backlog(
+    item_id: int,
+    payload: SkillBacklogUpdatePayload,
+    session: Session = Depends(get_session),
+):
+    """Updates status, notes, category, or reference links on a saved skill backlog entry."""
+    item = session.get(SavedSkillBacklog, item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail=f"Saved skill {item_id} not found")
+    if payload.status is not None:
+        item.status = payload.status
+    if payload.category is not None:
+        item.category = payload.category.strip()[:80]
+    if payload.drop_reason is not None:
+        item.drop_reason = payload.drop_reason.strip()[:200]
+    if payload.notes is not None:
+        item.notes = payload.notes.strip()[:2000]
+    if payload.reference_links is not None:
+        item.reference_links = _sanitize_links([l.model_dump() for l in payload.reference_links])
+    item.updated_at = datetime.now(timezone.utc)
+    session.add(item)
+    session.commit()
+    session.refresh(item)
+    return {"item": serialize_backlog_item(item)}
+
+
+@app.delete("/api/skill-backlog/{item_id}")
+def api_delete_skill_backlog(item_id: int, session: Session = Depends(get_session)):
+    """Removes a skill entry from the Reading List."""
+    item = session.get(SavedSkillBacklog, item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail=f"Saved skill {item_id} not found")
+    session.delete(item)
+    session.commit()
+    return {"deleted": True, "id": item_id}
+
+
+@app.post("/api/skill-backlog/{item_id}/graduate")
+def api_graduate_skill_backlog(item_id: int, session: Session = Depends(get_session)):
+    """Graduates a learned backlog skill into the Master Resume and rescores tracked jobs."""
+    item = session.get(SavedSkillBacklog, item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail=f"Saved skill {item_id} not found")
+    profile = _get_or_init_profile(session)
+    return graduate_backlog_skill_to_master(session, profile, item)

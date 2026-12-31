@@ -793,7 +793,7 @@ def normalize_experience_item(
     if is_current and not end_date:
         end_date = "Present"
 
-    raw_bullets = raw_exp.get("bullet_items") or raw_exp.get("bullets") or []
+    raw_bullets = raw_exp.get("bullets") or raw_exp.get("bullet_items") or []
     bullet_items = [b for b in (_normalize_bullet_entry(item) for item in raw_bullets) if b is not None]
     if enforce_budget:
         bullet_items, _ = enforce_recency_bullet_budget(
@@ -983,16 +983,44 @@ def _check_timeline_overlaps(experience_blocks: List[Dict[str, Any]]) -> List[Di
     return warnings
 
 
+_CONCEPT_STOPWORDS = frozenset({"and", "or", "of", "for", "with", "in", "on", "to", "the", "a", "an", "&"})
+
+
+def _stem_word(word: str) -> str:
+    """Light suffix stemmer for multi-word leadership/conceptual skill matching."""
+    w = word.lower()
+    for suffix in ("ation", "ment", "ing", "ers", "er", "es", "s"):
+        if len(w) > len(suffix) + 3 and w.endswith(suffix):
+            return w[: -len(suffix)]
+    return w
+
+
+def _is_skill_backed_in_corpus(skill: str, corpus: str, corpus_stems: set[str]) -> bool:
+    """Returns True if skill is backed via exact token boundary or multi-word stem coverage."""
+    tokens = normalize_skill_match_tokens(skill)
+    if any(_has_keyword_boundary(corpus, tok) for tok in tokens):
+        return True
+    # For multi-word conceptual/compound phrases (e.g., "Engineering Management", "Code & Design Reviews"),
+    # match when all content words' stems appear in the evidence corpus.
+    words = [w for w in re.findall(r"[a-z0-9]+", str(skill or "").lower()) if w not in _CONCEPT_STOPWORDS]
+    if len(words) >= 2 and all(len(w) >= 3 and not any(ch.isdigit() for ch in w) for w in words):
+        stems = [_stem_word(w) for w in words]
+        if all(st in corpus_stems for st in stems):
+            return True
+    return False
+
+
 def _check_unbacked_skills(
     skill_categories: Optional[List[Dict[str, Any]]],
     experience_blocks: List[Dict[str, Any]],
     projects: Optional[List[Dict[str, Any]]] = None,
+    summary: str = "",
 ) -> List[Dict[str, Any]]:
-    """Flags skills in Core Skills that have zero supporting mention in Experience or Projects."""
+    """Flags skills in Core Skills that have zero supporting mention in Summary, Experience, or Projects."""
     skills = flatten_skill_categories(skill_categories, max_skills=60)
     if not skills:
         return []
-    evidence_parts: List[str] = []
+    evidence_parts: List[str] = [str(summary or "")]
     for exp in experience_blocks or []:
         if not isinstance(exp, dict):
             continue
@@ -1010,11 +1038,8 @@ def _check_unbacked_skills(
     if not corpus:
         return []
 
-    unbacked: List[str] = []
-    for skill in skills:
-        tokens = normalize_skill_match_tokens(skill)
-        if not any(_has_keyword_boundary(corpus, tok) for tok in tokens):
-            unbacked.append(skill)
+    corpus_stems = {_stem_word(w) for w in re.findall(r"[a-z0-9]+", corpus) if len(w) >= 3}
+    unbacked = [skill for skill in skills if not _is_skill_backed_in_corpus(skill, corpus, corpus_stems)]
 
     if not unbacked:
         return []
@@ -1201,7 +1226,9 @@ def lint_resume(
             "original_value": None,
         })
 
-    warnings.extend(_check_unbacked_skills(skill_categories, experience_blocks or [], projects=projects))
+    warnings.extend(
+        _check_unbacked_skills(skill_categories, experience_blocks or [], projects=projects, summary=summary or "")
+    )
     warnings.extend(_check_timeline_overlaps(experience_blocks or []))
     warnings.extend(_check_persona_mismatch(experience_blocks or [], summary or "", job_title, job_description))
 

@@ -4,6 +4,8 @@ console.log("[CLIFF Background Worker] Initialized");
 const SYNC_ALARM_NAME = "cliff_background_sync_alarm";
 const LOCAL_API_BASE = "http://localhost:8000/api";
 const PROD_API_BASE = "https://cliff-backend-prod-gimnyg4ehq-uc.a.run.app/api";
+const DISCOVERY_STORAGE_KEY = "cliff_discovery_state";
+const MAX_BATCH_INGEST = 10;
 
 async function resolveApiBase() {
   const controller = new AbortController();
@@ -208,6 +210,303 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       });
     return true;
   }
+
+  if (request.action === "get_discovery_state") {
+    chrome.storage.local.get([DISCOVERY_STORAGE_KEY]).then((res) => {
+      sendResponse({ success: true, state: res?.[DISCOVERY_STORAGE_KEY] || null });
+    });
+    return true;
+  }
+
+  if (request.action === "clear_discovery_state") {
+    chrome.storage.local.remove([DISCOVERY_STORAGE_KEY]).then(() => {
+      sendResponse({ success: true });
+    });
+    return true;
+  }
+
+  if (request.action === "plan_and_discover") {
+    runPlanAndDiscover(request.payload || {})
+      .then((state) => sendResponse({ success: true, state }))
+      .catch((err) => {
+        console.warn("[CLIFF Discovery] plan_and_discover failed:", err);
+        sendResponse({ success: false, error: err?.message || String(err) });
+      });
+    return true;
+  }
+
+  if (request.action === "batch_ingest_jobs") {
+    runBatchIngest(request.jobs || [])
+      .then((state) => sendResponse({ success: true, state }))
+      .catch((err) => {
+        console.warn("[CLIFF Discovery] batch_ingest_jobs failed:", err);
+        sendResponse({ success: false, error: err?.message || String(err) });
+      });
+    return true;
+  }
 });
+
+async function saveDiscoveryState(patch) {
+  const existing = (await chrome.storage.local.get([DISCOVERY_STORAGE_KEY]))?.[DISCOVERY_STORAGE_KEY] || {};
+  const next = { ...existing, ...patch, updatedAt: new Date().toISOString() };
+  await chrome.storage.local.set({ [DISCOVERY_STORAGE_KEY]: next });
+  return next;
+}
+
+function waitForTabComplete(tabId, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      clearTimeout(timer);
+      resolve();
+    };
+    const onUpdated = (updatedId, changeInfo) => {
+      if (updatedId === tabId && changeInfo.status === "complete") {
+        setTimeout(finish, 900);
+      }
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.get(tabId).then((tab) => {
+      if (tab?.status === "complete") {
+        setTimeout(finish, 700);
+      }
+    }).catch(finish);
+  });
+}
+
+async function sendTabMessageSafe(tabId, message, retries = 3) {
+  for (let i = 0; i < retries; i += 1) {
+    try {
+      return await chrome.tabs.sendMessage(tabId, message);
+    } catch (err) {
+      if (i === retries - 1) throw err;
+      await new Promise((r) => setTimeout(r, 600));
+    }
+  }
+  return null;
+}
+
+async function runPlanAndDiscover({ query, sites, useProfileContext = true }) {
+  const cleanedQuery = (query || "").trim();
+  const targetSites = Array.isArray(sites) && sites.length > 0 ? sites : ["naukri", "linkedin"];
+  await saveDiscoveryState({
+    status: "planning",
+    statusMessage: "Asking CLIFF AI to plan search filters...",
+    query: cleanedQuery,
+    sites: targetSites,
+    intentSummary: "",
+    sitePlans: [],
+    appliedFilters: [],
+    missedFilters: [],
+    results: [],
+    batchProgress: null,
+    error: null,
+  });
+
+  const apiBase = await resolveApiBase();
+  const planRes = await fetch(`${apiBase}/ai/plan-job-search`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      query: cleanedQuery,
+      sites: targetSites,
+      use_profile_context: Boolean(useProfileContext),
+    }),
+  });
+  const planBody = await planRes.json().catch(() => ({}));
+  if (!planRes.ok) {
+    const errMsg = planBody?.detail || planBody?.error || `HTTP ${planRes.status}`;
+    return saveDiscoveryState({ status: "error", statusMessage: "Search planning failed", error: errMsg });
+  }
+
+  const sitePlans = Array.isArray(planBody.site_plans) ? planBody.site_plans : [];
+  await saveDiscoveryState({
+    status: "searching",
+    statusMessage: `Opening ${sitePlans.length} job board${sitePlans.length === 1 ? "" : "s"} & applying filters...`,
+    intentSummary: planBody.intent_summary || "",
+    sitePlans,
+  });
+
+  const collectedCards = [];
+  const appliedFilters = [];
+  const missedFilters = [];
+  const perSiteLimit = Math.max(5, Math.floor(25 / Math.max(1, sitePlans.length)));
+
+  for (let idx = 0; idx < sitePlans.length; idx += 1) {
+    const plan = sitePlans[idx];
+    await saveDiscoveryState({
+      status: "searching",
+      statusMessage: `Searching ${plan.label} (${idx + 1}/${sitePlans.length})...`,
+    });
+    let tab = null;
+    try {
+      tab = await chrome.tabs.create({ url: plan.search_url, active: idx === 0 });
+      await waitForTabComplete(tab.id, 15000);
+      if (Array.isArray(plan.dom_filters) && plan.dom_filters.length > 0) {
+        const filterRes = await sendTabMessageSafe(tab.id, {
+          action: "apply_search_filters",
+          domFilters: plan.dom_filters,
+        }).catch(() => ({ applied: [], missed: [] }));
+        (filterRes?.applied || []).forEach((item) => appliedFilters.push(`${plan.label} • ${item}`));
+        (filterRes?.missed || []).forEach((item) => missedFilters.push(`${plan.label} • ${item}`));
+      }
+      const extractRes = await sendTabMessageSafe(tab.id, {
+        action: "extract_search_results",
+        limit: perSiteLimit,
+      }).catch(() => ({ cards: [] }));
+      const cards = Array.isArray(extractRes?.cards) ? extractRes.cards : [];
+      cards.forEach((c) => {
+        if (collectedCards.length < 25) collectedCards.push(c);
+      });
+    } catch (err) {
+      console.warn(`[CLIFF Discovery] Site ${plan.site} scan warning:`, err?.message || err);
+    }
+  }
+
+  if (collectedCards.length === 0) {
+    return saveDiscoveryState({
+      status: "ready",
+      statusMessage: "Search tabs opened — no cards extracted automatically (try scrolling or signing in).",
+      appliedFilters,
+      missedFilters,
+      results: [],
+    });
+  }
+
+  await saveDiscoveryState({
+    status: "ranking",
+    statusMessage: `Ranking ${collectedCards.length} discovered jobs with CLIFF AI...`,
+    appliedFilters,
+    missedFilters,
+  });
+
+  const rankRes = await fetch(`${apiBase}/ai/rank-discovered-jobs`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      query: cleanedQuery,
+      use_profile_context: Boolean(useProfileContext),
+      cards: collectedCards,
+    }),
+  });
+  const rankBody = await rankRes.json().catch(() => ({}));
+  if (!rankRes.ok) {
+    const errMsg = rankBody?.detail || rankBody?.error || `HTTP ${rankRes.status}`;
+    return saveDiscoveryState({
+      status: "ready",
+      statusMessage: `Found ${collectedCards.length} jobs (AI ranking unavailable: ${errMsg})`,
+      appliedFilters,
+      missedFilters,
+      results: collectedCards.map((c) => ({ ...c, relevance_score: null, recommended: true, already_tracked: false, fit_reason: "" })),
+    });
+  }
+
+  const cardByUrl = new Map(collectedCards.map((c) => [c.url, c]));
+  const merged = (rankBody.ranked_jobs || []).map((ranked) => {
+    const card = cardByUrl.get(ranked.url) || {};
+    return {
+      ...card,
+      url: ranked.url,
+      canonical_url: ranked.canonical_url,
+      relevance_score: ranked.relevance_score,
+      recommended: ranked.recommended,
+      already_tracked: ranked.already_tracked,
+      fit_reason: ranked.fit_reason,
+    };
+  });
+
+  return saveDiscoveryState({
+    status: "ready",
+    statusMessage: `Found & ranked ${merged.length} relevant jobs.`,
+    appliedFilters,
+    missedFilters,
+    results: merged,
+    error: null,
+  });
+}
+
+async function runBatchIngest(selectedJobs) {
+  const jobs = (Array.isArray(selectedJobs) ? selectedJobs : []).slice(0, MAX_BATCH_INGEST);
+  if (jobs.length === 0) {
+    return saveDiscoveryState({ batchProgress: null });
+  }
+
+  const apiBase = await resolveApiBase();
+  const progress = {
+    running: true,
+    completed: 0,
+    total: jobs.length,
+    ingestedUrls: [],
+    failedItems: [],
+  };
+  await saveDiscoveryState({ batchProgress: progress });
+
+  let workerTab = null;
+  try {
+    workerTab = await chrome.tabs.create({ url: "about:blank", active: false });
+    for (const job of jobs) {
+      let payload = null;
+      try {
+        await chrome.tabs.update(workerTab.id, { url: job.url });
+        await waitForTabComplete(workerTab.id, 12000);
+        const scraped = await sendTabMessageSafe(workerTab.id, { action: "scrape_job" }, 2).catch(() => null);
+        if (scraped?.job && (scraped.job.rawDescription || "").length > 40) {
+          payload = scraped.job;
+        }
+      } catch (err) {
+        console.warn("[CLIFF Discovery] Worker tab scrape fallback for", job.url, err?.message || err);
+      }
+
+      if (!payload) {
+        payload = {
+          title: job.title || "Untitled Position",
+          company: job.company || "Unknown Company",
+          location: job.location || "",
+          url: job.url,
+          rawDescription: job.snippet || `${job.title || ""} at ${job.company || ""}`,
+          salaryRange: job.salary || "",
+          sourcePlatform: job.site || "Discovery",
+        };
+      }
+
+      try {
+        const res = await fetch(`${apiBase}/jobs`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+          const errText = await res.text();
+          throw new Error(`HTTP ${res.status}: ${errText.slice(0, 120)}`);
+        }
+        progress.ingestedUrls.push(job.url);
+      } catch (err) {
+        progress.failedItems.push({ url: job.url, title: job.title || job.url, error: err?.message || String(err) });
+      }
+
+      progress.completed += 1;
+      await saveDiscoveryState({ batchProgress: { ...progress } });
+    }
+  } finally {
+    if (workerTab?.id) {
+      chrome.tabs.remove(workerTab.id).catch(() => {});
+    }
+  }
+
+  progress.running = false;
+  const current = (await chrome.storage.local.get([DISCOVERY_STORAGE_KEY]))?.[DISCOVERY_STORAGE_KEY] || {};
+  const ingestedSet = new Set(progress.ingestedUrls);
+  const updatedResults = (current.results || []).map((r) =>
+    ingestedSet.has(r.url) ? { ...r, already_tracked: true } : r
+  );
+  return saveDiscoveryState({
+    results: updatedResults,
+    batchProgress: { ...progress },
+  });
+}
 
 

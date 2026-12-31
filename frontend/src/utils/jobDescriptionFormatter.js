@@ -13,7 +13,26 @@ const LINKEDIN_CHROME_CUTOFF_PATTERNS = [
   /^linkedin corporation\s*©/i,
   /^select language$/i,
   /^about the company$/i,
+  /^quick apply$/i,
+  /^all about us$/i,
+  /^beware of imposters/i,
+  /^report this job$/i,
+  /^similar jobs$/i,
+  /^connect with us$/i,
+  /^employer home$/i,
+  /^summons\/notices$/i,
+  /^grievances$/i,
+  /^report issue$/i,
+  /^fraud alert$/i,
+  /^trust\s*&\s*safety$/i,
+  /^apply on the go$/i,
+  /^get real-time updates on the app$/i,
+  /^all trademarks are the property of their respective owners/i,
+  /info edge\s*\(india\)/i,
 ];
+
+const NAUKRI_FOOTER_NEIGHBOR_RE =
+  /^(?:careers|employer home|sitemap|credits|help center|summons\/notices|grievances|report issue|privacy policy|terms\s*&\s*conditions|fraud alert|trust\s*&\s*safety)$/i;
 
 const KNOWN_SECTION_HEADINGS = new Set([
   "about the job",
@@ -22,12 +41,15 @@ const KNOWN_SECTION_HEADINGS = new Set([
   "role overview",
   "overview",
   "job description",
+  "job purpose",
   "position summary",
   "summary",
   "the opportunity",
   "what you'll do",
   "what you will do",
   "responsibilities",
+  "duties & responsibilities",
+  "duties and responsibilities",
   "key responsibilities",
   "core responsibilities",
   "primary responsibilities",
@@ -39,6 +61,8 @@ const KNOWN_SECTION_HEADINGS = new Set([
   "basic qualifications",
   "required qualifications",
   "preferred qualifications",
+  "required",
+  "preferred",
   "requirements",
   "must have",
   "nice to have",
@@ -55,6 +79,7 @@ const KNOWN_SECTION_HEADINGS = new Set([
   "benefits",
   "perks & benefits",
   "perks and benefits",
+  "working conditions",
   "compensation",
   "compensation & benefits",
   "why join us",
@@ -65,6 +90,8 @@ const KNOWN_SECTION_HEADINGS = new Set([
 
 const LIST_SECTIONS = new Set([
   "responsibilities",
+  "duties & responsibilities",
+  "duties and responsibilities",
   "key responsibilities",
   "core responsibilities",
   "primary responsibilities",
@@ -76,6 +103,8 @@ const LIST_SECTIONS = new Set([
   "basic qualifications",
   "required qualifications",
   "preferred qualifications",
+  "required",
+  "preferred",
   "requirements",
   "must have",
   "nice to have",
@@ -90,6 +119,7 @@ const LIST_SECTIONS = new Set([
   "benefits",
   "perks & benefits",
   "perks and benefits",
+  "working conditions",
 ]);
 
 function isTitleCaseSubheading(line, nextLine) {
@@ -137,7 +167,19 @@ export function parseJobDescriptionForDisplay(rawText) {
       break;
     }
 
-    const skillsMatch = trimmed.match(/^skills:\s*(.+)$/i);
+    if (/^(?:about us|careers)$/i.test(trimmed)) {
+      const nextNonEmpty = rawLines
+        .slice(i + 1, i + 8)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .slice(0, 3);
+      if (nextNonEmpty.some((l) => NAUKRI_FOOTER_NEIGHBOR_RE.test(l) || LINKEDIN_CHROME_CUTOFF_PATTERNS.some((re) => re.test(l)))) {
+        hasTrimmedChrome = true;
+        break;
+      }
+    }
+
+    const skillsMatch = trimmed.match(/^(?:key\s+)?skills:\s*(.+)$/i);
     if (skillsMatch && skillsMatch[1].includes(",")) {
       linkedinSkills = skillsMatch[1]
         .split(",")
@@ -146,7 +188,7 @@ export function parseJobDescriptionForDisplay(rawText) {
       continue;
     }
 
-    if (/^(?:…|\.\.\.)\s*more$/i.test(trimmed) || /^show (?:more|less)$/i.test(trimmed)) {
+    if (/^(?:…|\.\.\.)\s*more$/i.test(trimmed) || /^(?:show|view|read)\s+(?:more|less)$/i.test(trimmed)) {
       continue;
     }
 

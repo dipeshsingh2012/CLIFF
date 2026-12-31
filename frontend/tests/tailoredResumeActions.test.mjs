@@ -2,6 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   toggleKeywordInCategories,
+  addKeywordToCategories,
+  buildResumeSkillIndex,
+  isSkillCoveredInResume,
+  sanitizeTailoredExperienceForApi,
   addSkillsToCategory,
   moveSkillChip,
   deleteSkillChip,
@@ -107,4 +111,48 @@ test("applyLintIssueFix removes placeholder metric from experience bullet", () =
   });
   assert.ok(patched);
   assert.equal(patched.tailored_experience[0].bullets[0], "Reduced latency by 25% across APIs.");
+});
+
+test("addKeywordToCategories is idempotent and never toggles off existing skills", () => {
+  const initial = [{ category: "Backend", items: ["Node.js", "API integrations"] }];
+  const once = addKeywordToCategories(initial, "API integrations");
+  assert.deepEqual(once[0].items, ["Node.js", "API integrations"]);
+
+  const added = addKeywordToCategories(once, "GraphQL");
+  assert.deepEqual(added[0].items, ["Node.js", "API integrations", "GraphQL"]);
+});
+
+test("isSkillCoveredInResume detects compound skill subtokens, skill_categories, and skills_used", () => {
+  const resume = {
+    tailored_summary: "Engineering Manager building cloud systems.",
+    highlighted_skills: ["AWS (EC2, S3, Lambda)", "Python"],
+    skill_categories: [{ category: "Data", items: ["Event-Driven Pipelines"] }],
+    tailored_experience: [
+      {
+        role: "Engineering Manager",
+        company: "Acme",
+        bullets: ["Architected partner webhook services."],
+        skills_used: ["Observability"],
+      },
+    ],
+  };
+  const idx = buildResumeSkillIndex(resume);
+  assert.equal(isSkillCoveredInResume("Lambda", idx), true);
+  assert.equal(isSkillCoveredInResume("Event-Driven Pipelines", idx), true);
+  assert.equal(isSkillCoveredInResume("Observability", idx), true);
+  assert.equal(isSkillCoveredInResume("Kubernetes", idx), false);
+});
+
+test("sanitizeTailoredExperienceForApi strips extra keys and guards empty role", () => {
+  const cleaned = sanitizeTailoredExperienceForApi([
+    {
+      role: "",
+      company: "Acme",
+      bullets: ["Shipped APIs"],
+      unexpected_legacy_field: "should-be-removed",
+    },
+  ]);
+  assert.equal(cleaned.length, 1);
+  assert.equal(cleaned[0].role, "Experience");
+  assert.equal("unexpected_legacy_field" in cleaned[0], false);
 });

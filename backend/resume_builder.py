@@ -204,6 +204,7 @@ def serialize_tailored_resume(
         "tailored_match_score": record.tailored_match_score,
         "matched_keywords": record.matched_keywords or [],
         "missing_keywords": record.missing_keywords or [],
+        "copilot_threads": dict(record.copilot_threads or {}),
         "lint_warnings": warnings,
         "version": record.version,
         "created_at": record.created_at.isoformat() if record.created_at else None,
@@ -349,6 +350,76 @@ def update_tailored_resume_content(
         record.tailored_match_score,
     )
     return record
+
+
+MAX_COPILOT_THREADS = 100
+MAX_MESSAGES_PER_THREAD = 60
+
+
+def _sanitize_copilot_thread(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Normalizes a single Co-Pilot thread payload; returns None if empty or reset."""
+    if not isinstance(raw, dict) or raw.get("reset"):
+        return None
+    messages = [m for m in (raw.get("messages") or []) if isinstance(m, dict)][-MAX_MESSAGES_PER_THREAD:]
+    live_summary = str(raw.get("liveSummary") or "")
+    suggested_exp = [e for e in (raw.get("suggestedExperience") or []) if isinstance(e, dict)]
+    suggested_skills = [str(s) for s in (raw.get("suggestedSkills") or []) if str(s).strip()]
+    skills_to_remove = [str(s) for s in (raw.get("skillsToRemove") or []) if str(s).strip()]
+    dismissed_ids = [str(s).strip() for s in (raw.get("dismissedIds") or []) if str(s).strip()][:100]
+    live_draft = raw.get("liveDraft") if isinstance(raw.get("liveDraft"), dict) else None
+    if (
+        not messages
+        and not live_summary
+        and not suggested_exp
+        and not suggested_skills
+        and not skills_to_remove
+        and not dismissed_ids
+        and not live_draft
+    ):
+        return None
+    return {
+        "targetSection": str(raw.get("targetSection") or "general"),
+        "messages": messages,
+        "liveDraft": live_draft,
+        "liveSummary": live_summary,
+        "suggestedExperience": suggested_exp,
+        "suggestedSkills": suggested_skills,
+        "skillsToRemove": skills_to_remove,
+        "dismissedIds": dismissed_ids,
+        "questions": [str(q) for q in (raw.get("questions") or []) if str(q).strip()][:5],
+        "updated_at": str(raw.get("updated_at") or datetime.now(timezone.utc).isoformat()),
+    }
+
+
+def merge_copilot_threads(
+    session: Session,
+    record: TailoredResume,
+    incoming_threads: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Merge-upserts Co-Pilot conversation threads onto a TailoredResume record."""
+    merged = dict(record.copilot_threads or {})
+    for raw_key, raw_val in (incoming_threads or {}).items():
+        clean_key = str(raw_key or "").strip().lower()[:160]
+        if not clean_key:
+            continue
+        cleaned = _sanitize_copilot_thread(raw_val)
+        if cleaned is None:
+            merged.pop(clean_key, None)
+        elif len(merged) < MAX_COPILOT_THREADS or clean_key in merged:
+            merged[clean_key] = cleaned
+    record.copilot_threads = merged
+    record.updated_at = datetime.now(timezone.utc)
+    session.add(record)
+    session.commit()
+    session.refresh(record)
+    logger.info(
+        "[ResumeBuilder] state=copilot_threads_saved resume_id=%s job_id=%s incoming=%s total_threads=%s",
+        record.id,
+        record.job_id,
+        len(incoming_threads or {}),
+        len(merged),
+    )
+    return dict(record.copilot_threads or {})
 
 
 def refine_and_persist_bullet(

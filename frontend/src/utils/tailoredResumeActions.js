@@ -46,6 +46,115 @@ export function toggleKeywordInCategories(categories, keyword) {
   return next;
 }
 
+/**
+ * Idempotently adds a keyword into the best-matching skill category without ever toggling it off.
+ */
+export function addKeywordToCategories(categories, keyword) {
+  const clean = String(keyword || "").trim();
+  if (!clean) return categories;
+  const lower = clean.toLowerCase();
+  const next = (categories || []).map((cat) => ({
+    ...cat,
+    items: Array.isArray(cat.items) ? [...cat.items] : [],
+  }));
+  const alreadyPresent = next.some((cat) =>
+    cat.items.some((item) => String(item || "").trim().toLowerCase() === lower)
+  );
+  if (alreadyPresent) return next;
+  if (next.length === 0) {
+    return [{ category: "Core Skills", items: [clean] }];
+  }
+  const targetIdx = pickTargetCategoryIndex(next, clean);
+  next[targetIdx >= 0 ? targetIdx : 0].items.push(clean);
+  return next;
+}
+
+/**
+ * Builds a searchable index over a tailored resume's skills, categories, summary, and experience.
+ */
+export function buildResumeSkillIndex(tailoredResume) {
+  if (!tailoredResume) return { exactSet: new Set(), corpus: "", experienceCorpus: "" };
+  const exactSet = new Set();
+  const parts = [tailoredResume.tailored_summary || ""];
+  const experienceParts = [tailoredResume.tailored_summary || ""];
+
+  const recordSkill = (raw) => {
+    const clean = String(raw || "").trim();
+    if (!clean) return;
+    exactSet.add(clean.toLowerCase());
+    parts.push(clean);
+  };
+
+  for (const kw of tailoredResume.matched_keywords || []) recordSkill(kw);
+  for (const sk of tailoredResume.highlighted_skills || []) recordSkill(sk);
+  for (const cat of tailoredResume.skill_categories || []) {
+    for (const item of cat?.items || []) recordSkill(item);
+  }
+  for (const exp of tailoredResume.tailored_experience || []) {
+    if (exp?.role) {
+      parts.push(exp.role);
+      experienceParts.push(exp.role);
+    }
+    for (const sk of exp?.skills_used || []) recordSkill(sk);
+    for (const b of exp?.bullets || []) {
+      if (b) {
+        parts.push(b);
+        experienceParts.push(b);
+      }
+    }
+  }
+  return {
+    exactSet,
+    corpus: parts.join("\n").toLowerCase(),
+    experienceCorpus: experienceParts.join("\n").toLowerCase(),
+  };
+}
+
+/**
+ * Returns true if a skill is already covered in the tailored resume (exact or word-bounded in skills/bullets).
+ */
+export function isSkillCoveredInResume(skill, resumeIndex) {
+  const clean = String(skill || "").trim().toLowerCase();
+  if (!clean) return false;
+  if (resumeIndex?.exactSet?.has(clean)) return true;
+  if (!resumeIndex?.corpus) return false;
+  const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, "i").test(resumeIndex.corpus);
+}
+
+/**
+ * Returns true if a skill is explicitly backed in tailored_summary or tailored_experience bullets.
+ */
+export function isSkillBackedInExperience(skill, resumeIndex) {
+  const clean = String(skill || "").trim().toLowerCase();
+  if (!clean || !resumeIndex?.experienceCorpus) return false;
+  const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, "i").test(resumeIndex.experienceCorpus);
+}
+
+/**
+ * Strips unknown keys from tailored_experience items to satisfy backend TailoredExperienceItem(extra="forbid").
+ */
+export function sanitizeTailoredExperienceForApi(experienceList) {
+  if (!Array.isArray(experienceList)) return [];
+  return experienceList
+    .filter((exp) => exp && typeof exp === "object")
+    .map((exp) => ({
+      role: String(exp.role || exp.title || "Experience").trim() || "Experience",
+      title: String(exp.title || exp.role || "").trim(),
+      company: String(exp.company || "").trim(),
+      location: String(exp.location || "").trim(),
+      start_date: String(exp.start_date || "").trim(),
+      end_date: String(exp.end_date || "").trim(),
+      is_current: Boolean(exp.is_current),
+      period: String(exp.period || "").trim(),
+      bullets: Array.isArray(exp.bullets) ? exp.bullets.map((b) => String(b || "")).filter(Boolean) : [],
+      bullet_items: [],
+      original_bullets: Array.isArray(exp.original_bullets) ? exp.original_bullets.map(String) : [],
+      skills_used: Array.isArray(exp.skills_used) ? exp.skills_used.map(String) : [],
+    }));
+}
+
 export function addSkillsToCategory(categories, catIdx, rawInput, maxTotalSkills = MAX_TOTAL_SKILLS) {
   const parts = String(rawInput || "")
     .split(",")

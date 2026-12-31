@@ -19,6 +19,7 @@ from models import (
     JobLearningModule,
     JobMatchCache,
     ResumeUploadTask,
+    SavedSkillBacklog,
     TailoredResume,
     UserProfile,
 )
@@ -104,25 +105,30 @@ def _ensure_userprofile_columns() -> None:
 
 
 def _ensure_tailored_resume_columns() -> None:
-    """Idempotently adds optional skill_categories JSON column to tailoredresume."""
+    """Idempotently adds optional skill_categories and copilot_threads JSON columns to tailoredresume."""
+    specs = [
+        ("skill_categories", "JSONB DEFAULT '[]'::jsonb", "TEXT DEFAULT '[]'"),
+        ("copilot_threads", "JSONB DEFAULT '{}'::jsonb", "TEXT DEFAULT '{}'"),
+    ]
     try:
         inspector = sa_inspect(engine)
         if not inspector.has_table("tailoredresume"):
             return
         existing_cols = {col["name"] for col in inspector.get_columns("tailoredresume")}
-        if "skill_categories" in existing_cols:
-            return
         dialect = engine.dialect.name
-        with engine.begin() as conn:
-            if dialect == "postgresql":
-                conn.execute(
-                    text("ALTER TABLE tailoredresume ADD COLUMN IF NOT EXISTS skill_categories JSONB DEFAULT '[]'::jsonb;")
-                )
-            else:
-                conn.execute(
-                    text("ALTER TABLE tailoredresume ADD COLUMN skill_categories TEXT DEFAULT '[]';")
-                )
-        logger.info("[Database] state=migrated table=tailoredresume added_column=skill_categories dialect=%s", dialect)
+        for col_name, pg_type, sqlite_type in specs:
+            if col_name in existing_cols:
+                continue
+            with engine.begin() as conn:
+                if dialect == "postgresql":
+                    conn.execute(
+                        text(f"ALTER TABLE tailoredresume ADD COLUMN IF NOT EXISTS {col_name} {pg_type};")
+                    )
+                else:
+                    conn.execute(
+                        text(f"ALTER TABLE tailoredresume ADD COLUMN {col_name} {sqlite_type};")
+                    )
+            logger.info("[Database] state=migrated table=tailoredresume added_column=%s dialect=%s", col_name, dialect)
     except Exception as exc:
         logger.warning("[Database] state=migration_check_skipped table=tailoredresume error=%s", exc)
 
@@ -167,6 +173,32 @@ def _ensure_draft_pipeline_columns() -> None:
         logger.warning("[Database] state=migration_check_skipped table=draft_pipeline error=%s", exc)
 
 
+def _ensure_job_columns() -> None:
+    """Idempotently adds optional apply_url, top_skills, and company_reviews columns to job."""
+    specs = [
+        ("apply_url", "VARCHAR DEFAULT ''", "TEXT DEFAULT ''"),
+        ("top_skills", "JSONB DEFAULT '[]'::jsonb", "TEXT DEFAULT '[]'"),
+        ("company_reviews", "JSONB DEFAULT '{}'::jsonb", "TEXT DEFAULT '{}'"),
+    ]
+    try:
+        inspector = sa_inspect(engine)
+        if not inspector.has_table("job"):
+            return
+        existing = {col["name"] for col in inspector.get_columns("job")}
+        dialect = engine.dialect.name
+        for col_name, pg_type, sqlite_type in specs:
+            if col_name in existing:
+                continue
+            with engine.begin() as conn:
+                if dialect == "postgresql":
+                    conn.execute(text(f"ALTER TABLE job ADD COLUMN IF NOT EXISTS {col_name} {pg_type};"))
+                else:
+                    conn.execute(text(f"ALTER TABLE job ADD COLUMN {col_name} {sqlite_type};"))
+            logger.info("[Database] state=migrated table=job added_column=%s dialect=%s", col_name, dialect)
+    except Exception as exc:
+        logger.warning("[Database] state=migration_check_skipped table=job error=%s", exc)
+
+
 def create_db_and_tables():
     """Initializes database schema and ensures default user profile exists.
     
@@ -189,6 +221,7 @@ def create_db_and_tables():
         _ensure_userprofile_columns()
         _ensure_tailored_resume_columns()
         _ensure_draft_pipeline_columns()
+        _ensure_job_columns()
         seed_default_profile_if_empty()
         logger.info("[Database] Database schema and tables verified successfully.")
     except Exception as e:

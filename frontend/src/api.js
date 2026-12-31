@@ -350,7 +350,13 @@ export async function askResumeCopilot(resumeId, payload) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}: Co-Pilot request failed`);
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      const detail = Array.isArray(errBody.detail)
+        ? errBody.detail.map((d) => `${(d.loc || []).join(".")}: ${d.msg}`).join("; ")
+        : errBody.detail;
+      throw new Error(detail || `HTTP ${res.status}: Co-Pilot request failed`);
+    }
     const data = await res.json();
     const elapsed = (performance.now() - start).toFixed(1);
     logApi("RESPONSE", `POST /resumes/${resumeId}/copilot -> summary=${Boolean(data.suggested_summary)} (${elapsed}ms)`);
@@ -358,6 +364,30 @@ export async function askResumeCopilot(resumeId, payload) {
   } catch (err) {
     const elapsed = (performance.now() - start).toFixed(1);
     console.error(`[CLIFF API] POST /resumes/${resumeId}/copilot error (${elapsed}ms):`, err);
+    throw err;
+  }
+}
+
+export async function saveResumeCopilotThreads(resumeId, threads) {
+  const start = performance.now();
+  logApi("REQUEST", `PUT /resumes/${resumeId}/copilot-threads`, { keys: Object.keys(threads || {}) });
+  try {
+    const res = await fetch(`${API_BASE}/resumes/${resumeId}/copilot-threads`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ threads: threads || {} }),
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.detail || `HTTP ${res.status}: Failed to persist Co-Pilot threads`);
+    }
+    const data = await res.json();
+    const elapsed = (performance.now() - start).toFixed(1);
+    logApi("RESPONSE", `PUT /resumes/${resumeId}/copilot-threads -> total=${Object.keys(data.copilot_threads || {}).length} (${elapsed}ms)`);
+    return data;
+  } catch (err) {
+    const elapsed = (performance.now() - start).toFixed(1);
+    console.error(`[CLIFF API] PUT /resumes/${resumeId}/copilot-threads error (${elapsed}ms):`, err);
     throw err;
   }
 }
@@ -838,4 +868,82 @@ export async function rebaseMasterResumeFromFile(file) {
     console.error(`[CLIFF API] POST /master-resume/rebase-from-file error (${elapsed}ms):`, err);
     throw err;
   }
+}
+
+export async function getTailoredMasterDiff(resumeId) {
+  const start = performance.now();
+  logApi("REQUEST", `GET /resumes/${resumeId}/master-diff`);
+  const res = await fetch(`${API_BASE}/resumes/${resumeId}/master-diff`);
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody.detail || `HTTP ${res.status}: Failed to compute Master Resume diff`);
+  }
+  const data = await res.json();
+  logApi("RESPONSE", `GET /resumes/${resumeId}/master-diff (${(performance.now() - start).toFixed(1)}ms)`);
+  return data;
+}
+
+export async function promoteTailoredToMaster(resumeId, payload) {
+  const start = performance.now();
+  logApi("REQUEST", `POST /resumes/${resumeId}/promote-to-master`);
+  const res = await fetch(`${API_BASE}/resumes/${resumeId}/promote-to-master`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody.detail || `HTTP ${res.status}: Failed to promote to Master Resume`);
+  }
+  const data = await res.json();
+  logApi("RESPONSE", `POST /resumes/${resumeId}/promote-to-master (${(performance.now() - start).toFixed(1)}ms)`);
+  return data;
+}
+
+export async function getSkillBacklog(status = "") {
+  const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+  const res = await fetch(`${API_BASE}/skill-backlog${qs}`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}: Failed to fetch skill reading list`);
+  return res.json();
+}
+
+export async function saveSkillToBacklog(payload) {
+  const res = await fetch(`${API_BASE}/skill-backlog`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody.detail || `HTTP ${res.status}: Failed to save skill to reading list`);
+  }
+  return res.json();
+}
+
+export async function updateSkillBacklogItem(itemId, payload) {
+  const res = await fetch(`${API_BASE}/skill-backlog/${itemId}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody.detail || `HTTP ${res.status}: Failed to update saved skill`);
+  }
+  return res.json();
+}
+
+export async function deleteSkillBacklogItem(itemId) {
+  const res = await fetch(`${API_BASE}/skill-backlog/${itemId}`, { method: "DELETE" });
+  if (!res.ok) throw new Error(`HTTP ${res.status}: Failed to delete saved skill`);
+  return res.json();
+}
+
+export async function graduateSkillBacklogItem(itemId) {
+  const res = await fetch(`${API_BASE}/skill-backlog/${itemId}/graduate`, { method: "POST" });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody.detail || `HTTP ${res.status}: Failed to graduate skill`);
+  }
+  return res.json();
 }

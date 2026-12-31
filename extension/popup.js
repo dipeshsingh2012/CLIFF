@@ -91,6 +91,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     atsSection.style.display = "none";
     genericSection.style.display = "none";
     logPopup("info", "Context detected: LinkedIn Job page. Displaying LinkedIn ingest controls.");
+  } else if (currentUrl.includes("naukri.com")) {
+    detectionPill.innerText = "Naukri Job";
+    linkedinSection.style.display = "block";
+    atsSection.style.display = "none";
+    genericSection.style.display = "none";
+    logPopup("info", "Context detected: Naukri Job page. Displaying Naukri ingest controls.");
   } else if (
     currentUrl.includes("ashbyhq.com") ||
     currentUrl.includes("greenhouse.io") ||
@@ -439,6 +445,272 @@ document.addEventListener("DOMContentLoaded", async () => {
       logPopup("warn", "Clipboard copy failed", err?.message || err);
       btnCopyDebugJson.textContent = "Copy Failed";
     }
+  });
+
+  // 8. Multi-Site AI Job Discovery & Batch Ingest Controller
+  const tabAiSearch = document.getElementById("tab-ai-search");
+  const tabCurrentPage = document.getElementById("tab-current-page");
+  const panelAiSearch = document.getElementById("panel-ai-search");
+  const panelCurrentPage = document.getElementById("panel-current-page");
+  const discoveryQuery = document.getElementById("discovery-query");
+  const sitePillsWrap = document.getElementById("discovery-site-pills");
+  const discoveryUseProfile = document.getElementById("discovery-use-profile");
+  const btnRunDiscovery = document.getElementById("btn-run-discovery");
+  const btnClearDiscovery = document.getElementById("btn-clear-discovery");
+  const discoveryStatus = document.getElementById("discovery-status");
+  const discoveryError = document.getElementById("discovery-error");
+  const discoveryChips = document.getElementById("discovery-chips");
+  const resultsCard = document.getElementById("discovery-results-card");
+  const resultsHeading = document.getElementById("discovery-results-heading");
+  const selectedCountEl = document.getElementById("discovery-selected-count");
+  const resultsListEl = document.getElementById("discovery-results-list");
+  const btnSelectTop = document.getElementById("btn-select-top");
+  const btnSelectAll = document.getElementById("btn-select-all");
+  const btnBatchIngest = document.getElementById("btn-batch-ingest");
+  const batchProgressBanner = document.getElementById("batch-progress-banner");
+
+  const selectedUrls = new Set();
+  let currentDiscoveryResults = [];
+
+  function setActivePopupTab(tab) {
+    const isAi = tab === "ai";
+    tabAiSearch?.classList.toggle("active", isAi);
+    tabCurrentPage?.classList.toggle("active", !isAi);
+    tabAiSearch?.setAttribute("aria-selected", String(isAi));
+    tabCurrentPage?.setAttribute("aria-selected", String(!isAi));
+    if (panelAiSearch) panelAiSearch.style.display = isAi ? "block" : "none";
+    if (panelCurrentPage) panelCurrentPage.style.display = isAi ? "none" : "block";
+  }
+
+  tabAiSearch?.addEventListener("click", () => setActivePopupTab("ai"));
+  tabCurrentPage?.addEventListener("click", () => setActivePopupTab("page"));
+
+  function getSelectedSites() {
+    const active = [];
+    sitePillsWrap?.querySelectorAll(".site-pill.active").forEach((btn) => {
+      const site = btn.getAttribute("data-site");
+      if (site) active.push(site);
+    });
+    return active.length > 0 ? active : ["naukri"];
+  }
+
+  sitePillsWrap?.querySelectorAll(".site-pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const isActive = btn.classList.contains("active");
+      if (isActive && getSelectedSites().length <= 1) return;
+      btn.classList.toggle("active");
+    });
+  });
+
+  function updateSelectionUi() {
+    const count = selectedUrls.size;
+    if (selectedCountEl) selectedCountEl.textContent = `${count} selected`;
+    if (btnBatchIngest) {
+      btnBatchIngest.textContent = count > 0 ? `⚡ Ingest Selected (${count})` : "⚡ Ingest Selected";
+      btnBatchIngest.disabled = count === 0;
+    }
+  }
+
+  function safeExternalUrl(rawUrl) {
+    try {
+      const u = new URL(rawUrl);
+      return u.protocol === "http:" || u.protocol === "https:" ? u.href : "#";
+    } catch {
+      return "#";
+    }
+  }
+
+  function renderDiscoveryState(state) {
+    if (!state) {
+      if (discoveryStatus) discoveryStatus.style.display = "none";
+      if (discoveryError) discoveryError.style.display = "none";
+      if (discoveryChips) discoveryChips.replaceChildren();
+      if (resultsCard) resultsCard.style.display = "none";
+      if (btnClearDiscovery) btnClearDiscovery.style.display = "none";
+      currentDiscoveryResults = [];
+      selectedUrls.clear();
+      updateSelectionUi();
+      return;
+    }
+
+    if (discoveryQuery && !discoveryQuery.value && state.query) {
+      discoveryQuery.value = state.query;
+    }
+    if (btnClearDiscovery) btnClearDiscovery.style.display = "inline-block";
+
+    const busy = ["planning", "searching", "ranking"].includes(state.status);
+    if (btnRunDiscovery) {
+      btnRunDiscovery.disabled = busy;
+      btnRunDiscovery.textContent = busy ? "⏳ Working..." : "🔍 Find & Rank Jobs";
+    }
+
+    if (discoveryStatus) {
+      const msg = [state.statusMessage, state.intentSummary].filter(Boolean).join(" — ");
+      discoveryStatus.style.display = msg ? "block" : "none";
+      discoveryStatus.textContent = msg;
+    }
+
+    if (discoveryError) {
+      discoveryError.style.display = state.error ? "block" : "none";
+      discoveryError.textContent = state.error ? `⚠️ ${state.error}` : "";
+    }
+
+    if (discoveryChips) {
+      discoveryChips.replaceChildren();
+      (state.appliedFilters || []).slice(0, 8).forEach((lbl) => {
+        const chip = document.createElement("span");
+        chip.className = "filter-chip";
+        chip.textContent = `✓ ${lbl}`;
+        discoveryChips.appendChild(chip);
+      });
+      (state.missedFilters || []).slice(0, 4).forEach((lbl) => {
+        const chip = document.createElement("span");
+        chip.className = "filter-chip filter-chip-miss";
+        chip.textContent = `! ${lbl}`;
+        discoveryChips.appendChild(chip);
+      });
+    }
+
+    if (batchProgressBanner) {
+      const bp = state.batchProgress;
+      if (bp) {
+        batchProgressBanner.style.display = "block";
+        const failSuffix = bp.failedItems?.length ? ` • ${bp.failedItems.length} failed` : "";
+        batchProgressBanner.textContent = bp.running
+          ? `⏳ Ingesting ${bp.completed}/${bp.total} selected jobs...`
+          : `✓ Batch ingest done: ${bp.ingestedUrls?.length || 0}/${bp.total} saved${failSuffix}`;
+      } else {
+        batchProgressBanner.style.display = "none";
+      }
+    }
+
+    currentDiscoveryResults = Array.isArray(state.results) ? state.results : [];
+    if (resultsCard) {
+      resultsCard.style.display = currentDiscoveryResults.length > 0 ? "block" : "none";
+    }
+    if (resultsHeading) {
+      resultsHeading.textContent = `Discovered Jobs (${currentDiscoveryResults.length})`;
+    }
+    if (!resultsListEl) return;
+    resultsListEl.replaceChildren();
+
+    currentDiscoveryResults.forEach((job) => {
+      const row = document.createElement("div");
+      row.className = "job-row";
+
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.disabled = Boolean(job.already_tracked);
+      cb.checked = !job.already_tracked && selectedUrls.has(job.url);
+      cb.setAttribute("aria-label", `Select ${job.title || "job"}`);
+      cb.addEventListener("change", () => {
+        if (cb.checked) selectedUrls.add(job.url);
+        else selectedUrls.delete(job.url);
+        updateSelectionUi();
+      });
+
+      const body = document.createElement("div");
+      body.className = "job-row-body";
+
+      const top = document.createElement("div");
+      top.className = "debug-item-top";
+
+      const link = document.createElement("a");
+      link.className = "job-row-title";
+      link.href = safeExternalUrl(job.url);
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = job.title || "Untitled Role";
+
+      const badge = document.createElement("span");
+      badge.className = `debug-badge ${
+        job.already_tracked ? "badge-warn" : (job.relevance_score ?? 0) >= 75 ? "badge-ok" : "badge-warn"
+      }`;
+      badge.textContent = job.already_tracked
+        ? "Tracked"
+        : job.relevance_score !== null && job.relevance_score !== undefined
+          ? `${job.relevance_score}%`
+          : (job.site || "Job");
+
+      top.append(link, badge);
+
+      const meta = document.createElement("div");
+      meta.className = "job-row-meta";
+      meta.textContent = [job.company, job.location, job.experience, job.site].filter(Boolean).join(" • ");
+
+      body.append(top, meta);
+      if (job.fit_reason) {
+        const reason = document.createElement("div");
+        reason.className = "job-row-reason";
+        reason.textContent = job.fit_reason;
+        body.appendChild(reason);
+      }
+
+      row.append(cb, body);
+      resultsListEl.appendChild(row);
+    });
+    updateSelectionUi();
+  }
+
+  btnRunDiscovery?.addEventListener("click", () => {
+    const query = (discoveryQuery?.value || "").trim();
+    if (query.length < 3) {
+      if (discoveryError) {
+        discoveryError.style.display = "block";
+        discoveryError.textContent = "⚠️ Enter at least a short description (e.g. 'Healthcare data analyst in Bengaluru').";
+      }
+      return;
+    }
+    selectedUrls.clear();
+    chrome.runtime.sendMessage({
+      action: "plan_and_discover",
+      payload: {
+        query,
+        sites: getSelectedSites(),
+        useProfileContext: Boolean(discoveryUseProfile?.checked),
+      },
+    });
+  });
+
+  btnClearDiscovery?.addEventListener("click", () => {
+    selectedUrls.clear();
+    chrome.runtime.sendMessage({ action: "clear_discovery_state" }, () => {
+      renderDiscoveryState(null);
+    });
+  });
+
+  btnSelectTop?.addEventListener("click", () => {
+    selectedUrls.clear();
+    currentDiscoveryResults
+      .filter((j) => !j.already_tracked && (j.recommended || (j.relevance_score ?? 0) >= 75))
+      .slice(0, 10)
+      .forEach((j) => selectedUrls.add(j.url));
+    chrome.runtime.sendMessage({ action: "get_discovery_state" }, (res) => renderDiscoveryState(res?.state));
+  });
+
+  btnSelectAll?.addEventListener("click", () => {
+    selectedUrls.clear();
+    currentDiscoveryResults
+      .filter((j) => !j.already_tracked)
+      .slice(0, 10)
+      .forEach((j) => selectedUrls.add(j.url));
+    chrome.runtime.sendMessage({ action: "get_discovery_state" }, (res) => renderDiscoveryState(res?.state));
+  });
+
+  btnBatchIngest?.addEventListener("click", () => {
+    const chosen = currentDiscoveryResults.filter((j) => selectedUrls.has(j.url));
+    if (chosen.length === 0) return;
+    chrome.runtime.sendMessage({ action: "batch_ingest_jobs", jobs: chosen });
+  });
+
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && changes.cliff_discovery_state) {
+      renderDiscoveryState(changes.cliff_discovery_state.newValue || null);
+    }
+  });
+
+  chrome.runtime.sendMessage({ action: "get_discovery_state" }, (res) => {
+    renderDiscoveryState(res?.state || null);
   });
 });
 

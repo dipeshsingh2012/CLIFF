@@ -17,13 +17,29 @@ export default function PreExportQualityChecks({
   warnings = [],
   onApplyFix,
   onFixWithCopilot = null,
+  activeIssueId = null,
+  discussedIssueIds = [],
+  draftReadyIssueIds = [],
+  renderInlineCopilot = null,
+  dismissedIds: controlledDismissedIds = null,
+  onChangeDismissedIds = null,
 }) {
-  const [dismissedIds, setDismissedIds] = useState([]);
+  const [localDismissedIds, setLocalDismissedIds] = useState([]);
   const [inlineInputs, setInlineInputs] = useState({});
   const [isExpanded, setIsExpanded] = useState(true);
 
+  const dismissedIds = Array.isArray(controlledDismissedIds) ? controlledDismissedIds : localDismissedIds;
+  const setDismissedIds = (updater) => {
+    const next = typeof updater === "function" ? updater(dismissedIds) : updater;
+    if (onChangeDismissedIds) onChangeDismissedIds(next);
+    else setLocalDismissedIds(next);
+  };
+
   const dismissedSet = new Set(dismissedIds);
+  const discussedSet = new Set((discussedIssueIds || []).map((id) => String(id).toLowerCase()));
+  const draftReadySet = new Set((draftReadyIssueIds || []).map((id) => String(id).toLowerCase()));
   const activeIssues = (warnings || []).filter((w) => w?.id && !dismissedSet.has(w.id));
+  const dismissedActiveCount = (warnings || []).filter((w) => w?.id && dismissedSet.has(w.id)).length;
 
   if (activeIssues.length === 0) {
     return (
@@ -35,13 +51,13 @@ export default function PreExportQualityChecks({
           <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
           All quality checks passed
         </span>
-        {dismissedIds.length > 0 && (
+        {dismissedActiveCount > 0 && (
           <button
             type="button"
             onClick={() => setDismissedIds([])}
             className="text-[11px] underline text-[#2C6E49] hover:text-stone-900"
           >
-            Restore {dismissedIds.length} dismissed
+            Restore {dismissedActiveCount} dismissed
           </button>
         )}
       </div>
@@ -71,16 +87,27 @@ export default function PreExportQualityChecks({
             <ChevronDown className="w-3.5 h-3.5 text-stone-500 shrink-0 ml-1" />
           )}
         </button>
-        {onFixWithCopilot && (
-          <button
-            type="button"
-            onClick={() => onFixWithCopilot(activeIssues)}
-            className="shrink-0 inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-[#C25E38] hover:bg-[#B34B22] text-white transition-colors"
-          >
-            <Sparkles className="w-3 h-3" />
-            <span>Fix All with Co-Pilot</span>
-          </button>
-        )}
+        <div className="flex items-center gap-2 shrink-0">
+          {dismissedActiveCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setDismissedIds([])}
+              className="text-[11px] underline text-stone-500 hover:text-stone-900"
+            >
+              Restore {dismissedActiveCount} dismissed
+            </button>
+          )}
+          {onFixWithCopilot && (
+            <button
+              type="button"
+              onClick={() => onFixWithCopilot(activeIssues)}
+              className="shrink-0 inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-[#C25E38] hover:bg-[#B34B22] text-white transition-colors"
+            >
+              <Sparkles className="w-3 h-3" />
+              <span>Fix All with Co-Pilot</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {isExpanded && (
@@ -89,100 +116,137 @@ export default function PreExportQualityChecks({
             const badgeLabel = issue.category_label || "Suggestion";
             const badgeStyle = BADGE_STYLES[badgeLabel] || "bg-stone-100 text-stone-700 border-stone-200";
             const inputVal = inlineInputs[issue.id] ?? "";
+            const issueKey = String(issue.id || "").toLowerCase();
+            const isActive = activeIssueId === issue.id;
+            const hasDraftReady = draftReadySet.has(issueKey);
+            const isDiscussed = discussedSet.has(issueKey);
 
             return (
-              <div
-                key={issue.id}
-                className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-[#FAF8F5] border border-stone-200 text-[11px]"
-              >
-                <div className="flex items-center gap-2 min-w-0 flex-1">
-                  <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border shrink-0 ${badgeStyle}`}>
-                    {badgeLabel}
-                  </span>
-                  <span className="text-stone-700 leading-snug">{issue.message}</span>
-                </div>
+              <div key={issue.id} className="space-y-1.5">
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-xl border text-[11px] transition-colors ${
+                    isActive
+                      ? "bg-[#FDF4EF]/70 border-[#C25E38]/50"
+                      : "bg-[#FAF8F5] border-stone-200"
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border shrink-0 ${badgeStyle}`}>
+                      {badgeLabel}
+                    </span>
+                    {hasDraftReady && (
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 shrink-0">
+                        Draft Ready
+                      </span>
+                    )}
+                    {!hasDraftReady && isDiscussed && (
+                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-[#EFF6F1] text-[#2C6E49] border border-[#D4E8DC] shrink-0">
+                        Discussed
+                      </span>
+                    )}
+                    <span className="text-stone-700 leading-snug">{issue.message}</span>
+                  </div>
 
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {issue.fix_type === "auto_replace" && issue.suggested_value && onApplyFix && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onApplyFix(issue);
-                        handleDismiss(issue.id);
-                      }}
-                      className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-[#0F5C6E] hover:bg-[#0B4654] text-white transition-colors"
-                    >
-                      Fix &rarr; &ldquo;{issue.suggested_value}&rdquo;
-                    </button>
-                  )}
-
-                  {issue.fix_type === "inline_input" && onApplyFix && (
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        if (!inputVal.trim()) return;
-                        onApplyFix(issue, inputVal.trim());
-                        setInlineInputs((prev) => ({ ...prev, [issue.id]: "" }));
-                        handleDismiss(issue.id);
-                      }}
-                      className="flex items-center gap-1"
-                    >
-                      <input
-                        type="text"
-                        aria-label={`Enter value for ${badgeLabel}`}
-                        value={inputVal}
-                        onChange={(e) =>
-                          setInlineInputs((prev) => ({ ...prev, [issue.id]: e.target.value }))
-                        }
-                        placeholder="Year"
-                        className="w-16 text-[11px] bg-white border border-stone-300 rounded-md px-2 py-0.5 text-stone-900 focus:outline-none focus:border-[#0F5C6E]"
-                      />
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {issue.fix_type === "auto_replace" && issue.suggested_value && onApplyFix && (
                       <button
-                        type="submit"
-                        disabled={!inputVal.trim()}
-                        className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-stone-900 text-white hover:bg-stone-800 disabled:opacity-40"
+                        type="button"
+                        onClick={() => {
+                          onApplyFix(issue);
+                          handleDismiss(issue.id);
+                        }}
+                        className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-[#0F5C6E] hover:bg-[#0B4654] text-white transition-colors"
                       >
-                        Save
+                        Fix &rarr; &ldquo;{issue.suggested_value}&rdquo;
                       </button>
-                    </form>
-                  )}
+                    )}
 
-                  {issue.fix_type === "llm_condense" && onApplyFix && (
+                    {issue.fix_type === "inline_input" && onApplyFix && (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          if (!inputVal.trim()) return;
+                          onApplyFix(issue, inputVal.trim());
+                          setInlineInputs((prev) => ({ ...prev, [issue.id]: "" }));
+                          handleDismiss(issue.id);
+                        }}
+                        className="flex items-center gap-1"
+                      >
+                        <input
+                          type="text"
+                          aria-label={`Enter value for ${badgeLabel}`}
+                          value={inputVal}
+                          onChange={(e) =>
+                            setInlineInputs((prev) => ({ ...prev, [issue.id]: e.target.value }))
+                          }
+                          placeholder="Year"
+                          className="w-16 text-[11px] bg-white border border-stone-300 rounded-md px-2 py-0.5 text-stone-900 focus:outline-none focus:border-[#0F5C6E]"
+                        />
+                        <button
+                          type="submit"
+                          disabled={!inputVal.trim()}
+                          className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-stone-900 text-white hover:bg-stone-800 disabled:opacity-40"
+                        >
+                          Save
+                        </button>
+                      </form>
+                    )}
+
+                    {issue.fix_type === "llm_condense" && onApplyFix && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onApplyFix(issue);
+                          handleDismiss(issue.id);
+                        }}
+                        className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-white border border-stone-300 text-stone-800 hover:border-[#0F5C6E] hover:text-[#0F5C6E] inline-flex items-center gap-1"
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        <span>Condense Role</span>
+                      </button>
+                    )}
+
+                    {onFixWithCopilot && (
+                      <button
+                        type="button"
+                        onClick={() => onFixWithCopilot([issue])}
+                        aria-label={`Fix ${badgeLabel} with Co-Pilot`}
+                        title={
+                          hasDraftReady
+                            ? "Review pending Co-Pilot draft for this check"
+                            : isDiscussed
+                              ? "Continue Co-Pilot chat for this check"
+                              : "Fix this check with Co-Pilot"
+                        }
+                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-semibold border transition-colors ${
+                          isActive
+                            ? "bg-[#C25E38] text-white border-[#C25E38]"
+                            : hasDraftReady
+                              ? "bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300"
+                              : isDiscussed
+                                ? "bg-[#EFF6F1] hover:bg-[#D4E8DC] text-[#2C6E49] border-[#C3D9CB]"
+                                : "bg-[#FDF4EF] hover:bg-[#F7E5DA] text-[#B34B22] border-[#F2D7C9]"
+                        }`}
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        <span>{isActive ? "Hide AI" : hasDraftReady ? "Review Draft" : isDiscussed ? "View Chat" : "AI"}</span>
+                      </button>
+                    )}
+
                     <button
                       type="button"
-                      onClick={() => {
-                        onApplyFix(issue);
-                        handleDismiss(issue.id);
-                      }}
-                      className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-white border border-stone-300 text-stone-800 hover:border-[#0F5C6E] hover:text-[#0F5C6E] inline-flex items-center gap-1"
+                      onClick={() => handleDismiss(issue.id)}
+                      aria-label={`Dismiss ${badgeLabel} warning`}
+                      title="Dismiss"
+                      className="p-1 rounded-md text-stone-400 hover:text-stone-700 hover:bg-stone-200/70"
                     >
-                      <Sparkles className="w-3 h-3" />
-                      <span>Condense Role</span>
+                      <X className="w-3.5 h-3.5" />
                     </button>
-                  )}
-
-                  {onFixWithCopilot && (
-                    <button
-                      type="button"
-                      onClick={() => onFixWithCopilot([issue])}
-                      aria-label={`Fix ${badgeLabel} with Co-Pilot`}
-                      title="Fix this check with Co-Pilot"
-                      className="p-1.5 rounded-lg bg-[#FDF4EF] hover:bg-[#F7E5DA] text-[#B34B22] border border-[#F2D7C9] transition-colors"
-                    >
-                      <Sparkles className="w-3 h-3" />
-                    </button>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => handleDismiss(issue.id)}
-                    aria-label={`Dismiss ${badgeLabel} warning`}
-                    title="Dismiss"
-                    className="p-1 rounded-md text-stone-400 hover:text-stone-700 hover:bg-stone-200/70"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
+                  </div>
                 </div>
+                {isActive && renderInlineCopilot && (
+                  <div className="pl-2">{renderInlineCopilot(issue)}</div>
+                )}
               </div>
             );
           })}

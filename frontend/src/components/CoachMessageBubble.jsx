@@ -1,5 +1,29 @@
 import React, { useState } from "react";
 import { Copy, Check, RefreshCw, Pencil, X, Cpu, Clock } from "lucide-react";
+import AiLatencyBadge from "./AiLatencyBadge";
+
+function formatTokenCount(n) {
+  const num = Number(n);
+  if (!Number.isFinite(num) || num <= 0) return "0";
+  return num >= 1000 ? `${(num / 1000).toFixed(1)}k` : String(Math.round(num));
+}
+
+const FALLBACK_USD_TO_INR = 86;
+
+function formatCostInr(tokenUsage) {
+  if (!tokenUsage) return "";
+  const rawInr = Number(tokenUsage.estimated_cost_inr);
+  const rawUsd = Number(tokenUsage.estimated_cost_usd);
+  const inr = Number.isFinite(rawInr) && rawInr > 0
+    ? rawInr
+    : Number.isFinite(rawUsd) && rawUsd > 0
+      ? rawUsd * FALLBACK_USD_TO_INR
+      : 0;
+  if (inr <= 0) return "";
+  if (inr < 0.01) return "<₹0.01";
+  if (inr < 1) return `₹${inr.toFixed(2)}`;
+  return `₹${inr.toFixed(2)}`;
+}
 
 function formatMessageTime(iso) {
   if (!iso) return "";
@@ -21,6 +45,7 @@ export default function CoachMessageBubble({
 }) {
   const isUser = message.role === "user";
   const [copied, setCopied] = useState(false);
+  const [copiedId, setCopiedId] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [editText, setEditText] = useState(message.content || "");
 
@@ -28,6 +53,14 @@ export default function CoachMessageBubble({
     navigator.clipboard.writeText(message.content || "");
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1500);
+  };
+
+  const handleCopyId = () => {
+    if (!message.id) return;
+    const copyVal = message.trace_id ? `${message.id} (${message.trace_id})` : message.id;
+    navigator.clipboard.writeText(copyVal);
+    setCopiedId(true);
+    window.setTimeout(() => setCopiedId(false), 1500);
   };
 
   const handleSaveEdit = () => {
@@ -87,6 +120,21 @@ export default function CoachMessageBubble({
 
       {/* Metadata + Action Bar */}
       <div className="flex flex-wrap items-center gap-2 px-1 text-[10px] text-stone-400">
+        {message.id && (
+          <button
+            type="button"
+            onClick={handleCopyId}
+            title={
+              message.trace_id
+                ? `Click to copy ID: ${message.id} | Trace: ${message.trace_id}`
+                : `Click to copy message ID: ${message.id}`
+            }
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-stone-50 hover:bg-stone-100 text-stone-500 border border-stone-200 font-mono transition-colors"
+          >
+            <span>#{message.id}</span>
+            {copiedId && <Check className="w-2.5 h-2.5 text-[#2C6E49]" />}
+          </button>
+        )}
         {!isUser && message.model_name && (
           <span
             title={`Model: ${message.model_name}`}
@@ -96,6 +144,21 @@ export default function CoachMessageBubble({
             <span>{message.model_name}</span>
           </span>
         )}
+        {!isUser && <AiLatencyBadge durationMs={message.duration_ms} />}
+        {!isUser && message.token_usage?.total_tokens > 0 && (() => {
+          const costLabel = formatCostInr(message.token_usage);
+          return (
+            <span
+              title={`Prompt: ${Number(message.token_usage.prompt_tokens || 0).toLocaleString()} tokens | Output: ${Number(message.token_usage.output_tokens || 0).toLocaleString()} tokens | Total: ${Number(message.token_usage.total_tokens || 0).toLocaleString()} tokens${costLabel ? ` | Est. Cost: ${costLabel}` : ""}`}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-stone-100 text-stone-600 border border-stone-200 font-mono"
+            >
+              <span>
+                {formatTokenCount(message.token_usage.prompt_tokens)} in · {formatTokenCount(message.token_usage.output_tokens)} out
+                {costLabel ? ` · ${costLabel}` : ""}
+              </span>
+            </span>
+          );
+        })()}
         {formattedTime && (
           <span className="inline-flex items-center gap-0.5" title={message.created_at}>
             <Clock className="w-2.5 h-2.5" />
@@ -126,13 +189,13 @@ export default function CoachMessageBubble({
           <Pencil className="w-3 h-3" />
           <span>Edit</span>
         </button>
-        {!isUser && onRetry && (
+        {onRetry && (
           <button
             type="button"
             disabled={isSending}
-            onClick={() => onRetry(index)}
-            aria-label="Retry AI response"
-            title="Regenerate this AI response"
+            onClick={() => onRetry(index, isUser)}
+            aria-label={isUser ? "Retry sending this prompt" : "Retry AI response"}
+            title={isUser ? "Resend this prompt" : "Regenerate this AI response"}
             className="inline-flex items-center gap-0.5 hover:text-[#C25E38] disabled:opacity-40 transition-colors"
           >
             <RefreshCw className={`w-3 h-3 ${isSending ? "animate-spin" : ""}`} />

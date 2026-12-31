@@ -73,6 +73,9 @@ class Job(SQLModel, table=True):
     company_size: Optional[str] = Field(default="")
     company_industry: Optional[str] = Field(default="")
     hiring_manager: Optional[Dict[str, Any]] = Field(default={}, sa_column=Column(JSON))
+    apply_url: Optional[str] = Field(default="")
+    top_skills: List[str] = Field(default=[], sa_column=Column(JSON))
+    company_reviews: Optional[Dict[str, Any]] = Field(default={}, sa_column=Column(JSON))
 
 
 class JobIntelligence(SQLModel, table=True):
@@ -141,6 +144,7 @@ class TailoredResume(SQLModel, table=True):
     tailored_match_score: int = Field(default=0)
     matched_keywords: List[str] = Field(default=[], sa_column=Column(JSON))
     missing_keywords: List[str] = Field(default=[], sa_column=Column(JSON))
+    copilot_threads: Dict[str, Any] = Field(default={}, sa_column=Column(JSON))
     version: int = Field(default=1)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -203,5 +207,21 @@ class DraftGenerationLog(SQLModel, table=True):
     candidates_token_count: int = Field(default=0)
     feedback_action: Optional[str] = Field(default=None)
     feedback_edited_text: Optional[str] = Field(default=None, sa_column=Column(Text))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class SavedSkillBacklog(SQLModel, table=True):
+    """Persisted reading list of dropped or deferred skills with job provenance and study notes."""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    skill: str
+    skill_key: str = Field(unique=True, index=True)
+    category: str = Field(default="")
+    status: str = Field(default="TO_READ")  # TO_READ | LEARNING | LEARNED
+    drop_reason: str = Field(default="")
+    jd_excerpt: str = Field(default="", sa_column=Column(Text))
+    notes: str = Field(default="", sa_column=Column(Text))
+    reference_links: List[Dict[str, str]] = Field(default=[], sa_column=Column(JSON))
+    seen_in_jobs: List[Dict[str, Any]] = Field(default=[], sa_column=Column(JSON))
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

@@ -14,7 +14,8 @@ import {
   ChevronRight,
   TrendingUp,
   AlertTriangle,
-  Lightbulb
+  Lightbulb,
+  Bookmark
 } from "lucide-react";
 import {
   getLmsModules,
@@ -22,6 +23,8 @@ import {
   submitLmsQuiz,
   graduateLmsSkill
 } from "../api";
+import AiLatencyBadge from "./AiLatencyBadge";
+import SkillReadingListPanel from "./SkillReadingListPanel";
 
 export default function MiniLmsAcademy({ job, routeParams = null, onUpdateParams = null, onSkillGraduated }) {
   const [modules, setModules] = useState([]);
@@ -47,6 +50,8 @@ export default function MiniLmsAcademy({ job, routeParams = null, onUpdateParams
   };
   const [isLoading, setIsLoading] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
+  const [trackDurationMs, setTrackDurationMs] = useState(null);
+  const [academyView, setAcademyView] = useState("track");
 
   // Quiz state
   const [selectedAnswers, setSelectedAnswers] = useState({});
@@ -91,6 +96,7 @@ export default function MiniLmsAcademy({ job, routeParams = null, onUpdateParams
     setIsGenerating(true);
     try {
       const data = await generateLmsTrack(job.id);
+      setTrackDurationMs(data?.duration_ms ?? null);
       const mods = data.modules || [];
       setModules(mods);
       if (mods.length > 0) {
@@ -282,6 +288,29 @@ export default function MiniLmsAcademy({ job, routeParams = null, onUpdateParams
               </div>
             )}
 
+            <div className="inline-flex bg-stone-100 p-1 rounded-xl border border-stone-200">
+              <button
+                type="button"
+                onClick={() => setAcademyView("track")}
+                className={`inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1 rounded-lg transition-colors ${
+                  academyView === "track" ? "bg-white text-stone-900 shadow-xs" : "text-stone-600 hover:text-stone-900"
+                }`}
+              >
+                <GraduationCap className="w-3.5 h-3.5 text-[#C25E38]" />
+                <span>Learning Track</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setAcademyView("reading_list")}
+                className={`inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1 rounded-lg transition-colors ${
+                  academyView === "reading_list" ? "bg-white text-stone-900 shadow-xs" : "text-stone-600 hover:text-stone-900"
+                }`}
+              >
+                <Bookmark className="w-3.5 h-3.5 text-[#C25E38]" />
+                <span>Skill Reading List</span>
+              </button>
+            </div>
+            <AiLatencyBadge durationMs={trackDurationMs} prefix="Generated in" />
             <button
               onClick={handleGenerateTrack}
               disabled={isGenerating}
@@ -313,6 +342,10 @@ export default function MiniLmsAcademy({ job, routeParams = null, onUpdateParams
         )}
       </div>
 
+      {academyView === "reading_list" ? (
+        <SkillReadingListPanel job={job} onSkillGraduated={onSkillGraduated} />
+      ) : (
+        <>
       {/* Graduation Success Toast */}
       {graduationSuccess && (
         <div className="bg-[#F0F5F2] border border-[#C3D9CB] text-[#2C6E49] text-xs px-4 py-3 rounded-xl flex items-center justify-between shadow-xs animate-in fade-in">
@@ -717,6 +750,8 @@ export default function MiniLmsAcademy({ job, routeParams = null, onUpdateParams
           </div>
 
         </div>
+      )}
+        </>
       )}
     </div>
   );

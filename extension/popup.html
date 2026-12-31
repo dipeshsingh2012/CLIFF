@@ -10,11 +10,11 @@
       padding: 0;
     }
     body {
-      width: 360px;
+      width: 390px;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
       background-color: #090d16;
       color: #f1f5f9;
-      padding: 16px;
+      padding: 14px;
       font-size: 13px;
       line-height: 1.4;
     }
@@ -269,6 +269,152 @@
       gap: 6px;
       margin-top: 8px;
     }
+    .nav-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      background: #0f172a;
+      border: 1px solid #1e293b;
+      border-radius: 10px;
+      padding: 4px;
+      margin-bottom: 12px;
+    }
+    .nav-tab {
+      background: transparent;
+      border: none;
+      color: #94a3b8;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 6px 8px;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+    .nav-tab.active {
+      background: #14b8a6;
+      color: #042f2e;
+    }
+    .nl-textarea {
+      width: 100%;
+      min-height: 62px;
+      background: #020617;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      color: #f8fafc;
+      font-size: 12px;
+      padding: 8px;
+      resize: vertical;
+      font-family: inherit;
+      margin-bottom: 8px;
+    }
+    .site-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-bottom: 8px;
+    }
+    .site-pill {
+      background: #020617;
+      border: 1px solid #334155;
+      color: #94a3b8;
+      border-radius: 999px;
+      padding: 3px 9px;
+      font-size: 10px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .site-pill.active {
+      background: rgba(20, 184, 166, 0.16);
+      border-color: #14b8a6;
+      color: #2dd4bf;
+    }
+    .profile-toggle {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      color: #cbd5e1;
+      margin-bottom: 8px;
+      cursor: pointer;
+    }
+    .chip-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 6px;
+    }
+    .filter-chip {
+      font-size: 9px;
+      padding: 2px 6px;
+      border-radius: 999px;
+      background: rgba(16, 185, 129, 0.14);
+      color: #34d399;
+      border: 1px solid rgba(16, 185, 129, 0.35);
+    }
+    .filter-chip-miss {
+      background: rgba(245, 158, 11, 0.14);
+      color: #fbbf24;
+      border-color: rgba(245, 158, 11, 0.35);
+    }
+    .results-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-top: 8px;
+      margin-bottom: 6px;
+    }
+    .mini-btn {
+      background: #1e293b;
+      border: 1px solid #334155;
+      color: #cbd5e1;
+      border-radius: 6px;
+      padding: 3px 7px;
+      font-size: 10px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .discovery-list {
+      max-height: 230px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+    .job-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      background: #020617;
+      border: 1px solid #1e293b;
+      border-radius: 8px;
+      padding: 8px;
+    }
+    .job-row-body {
+      flex: 1;
+      min-width: 0;
+    }
+    .job-row-title {
+      color: #f8fafc;
+      font-size: 11px;
+      font-weight: 700;
+      text-decoration: none;
+      display: block;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .job-row-title:hover { color: #2dd4bf; text-decoration: underline; }
+    .job-row-meta {
+      font-size: 10px;
+      color: #94a3b8;
+      margin-top: 2px;
+    }
+    .job-row-reason {
+      font-size: 10px;
+      color: #2dd4bf;
+      margin-top: 3px;
+    }
   </style>
 </head>
 <body>
@@ -285,6 +431,66 @@
     </div>
   </div>
 
+  <!-- Top Tab Switcher -->
+  <div class="nav-tabs" role="tablist" aria-label="CLIFF Popup Mode">
+    <button id="tab-ai-search" type="button" class="nav-tab active" role="tab" aria-selected="true">✨ AI Job Search</button>
+    <button id="tab-current-page" type="button" class="nav-tab" role="tab" aria-selected="false">⚡ Current Page</button>
+  </div>
+
+  <!-- AI Multi-Site Job Discovery Panel -->
+  <div id="panel-ai-search">
+    <div class="card">
+      <div class="card-title">
+        <span>Natural Language Job Finder</span>
+        <button id="btn-clear-discovery" type="button" class="mini-btn" style="display: none;">Clear</button>
+      </div>
+      <textarea
+        id="discovery-query"
+        class="nl-textarea"
+        aria-label="Describe the jobs you want to find"
+        placeholder="e.g. Healthcare data analyst or ops roles in Bengaluru, 2-5 yrs, hybrid, last 7 days"
+      ></textarea>
+      <div id="discovery-site-pills" class="site-pills" role="group" aria-label="Target job boards">
+        <button type="button" class="site-pill active" data-site="naukri">Naukri</button>
+        <button type="button" class="site-pill active" data-site="linkedin">LinkedIn</button>
+        <button type="button" class="site-pill" data-site="indeed">Indeed</button>
+        <button type="button" class="site-pill" data-site="foundit">Foundit</button>
+        <button type="button" class="site-pill" data-site="wellfound">Wellfound</button>
+        <button type="button" class="site-pill" data-site="instahyre">Instahyre</button>
+      </div>
+      <label class="profile-toggle">
+        <input id="discovery-use-profile" type="checkbox" checked>
+        <span>Use my CLIFF Profile for smarter filters & ranking</span>
+      </label>
+      <button id="btn-run-discovery" type="button" class="btn btn-primary">
+        <span>🔍 Find & Rank Jobs</span>
+      </button>
+      <div id="discovery-status" class="debug-meta" style="margin-top: 8px; display: none;"></div>
+      <div id="discovery-error" class="debug-warn" style="display: none;"></div>
+      <div id="discovery-chips" class="chip-row"></div>
+    </div>
+
+    <div id="discovery-results-card" class="card" style="display: none;">
+      <div class="card-title">
+        <span id="discovery-results-heading">Discovered Jobs</span>
+        <span id="discovery-selected-count" style="font-size: 10px; color: #2dd4bf;">0 selected</span>
+      </div>
+      <div class="results-toolbar">
+        <div style="display: flex; gap: 5px;">
+          <button id="btn-select-top" type="button" class="mini-btn">Select Top</button>
+          <button id="btn-select-all" type="button" class="mini-btn">Select All</button>
+        </div>
+        <button id="btn-batch-ingest" type="button" class="mini-btn" style="background: #14b8a6; color: #042f2e; border-color: #14b8a6;">
+          ⚡ Ingest Selected
+        </button>
+      </div>
+      <div id="batch-progress-banner" class="debug-meta" style="margin-bottom: 6px; color: #2dd4bf; display: none;"></div>
+      <div id="discovery-results-list" class="discovery-list"></div>
+    </div>
+  </div>
+
+  <!-- Current Page Context Panel -->
+  <div id="panel-current-page" style="display: none;">
   <!-- Page Context Card -->
   <div class="card">
     <div class="card-title">
@@ -386,6 +592,7 @@
   </div>
 
   <!-- Footer Navigation -->
+  </div>
   <div class="footer">
     <a href="http://localhost:8080" target="_blank" class="link">
       Open React Dashboard ↗

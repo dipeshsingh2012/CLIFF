@@ -20,6 +20,7 @@ import {
   User,
   Briefcase
 } from "lucide-react";
+import { getJobTimestamps } from "../utils/jobTimestamps";
 
 const COLUMNS = [
   { id: "Saved", label: "Saved", icon: Clock, color: "text-stone-600", border: "border-stone-300", bg: "bg-stone-50" },
@@ -207,7 +208,9 @@ export default function KanbanBoard({
                     <span>No jobs in {col.label.toLowerCase()}</span>
                   </div>
                 ) : (
-                  colJobs.map(job => (
+                  colJobs.map(job => {
+                    const { added, applied } = getJobTimestamps(job);
+                    return (
                     <div
                       key={job.id}
                       className="group bg-white hover:bg-[#FAF8F5] border border-stone-200 hover:border-stone-300 rounded-xl p-3.5 transition-all shadow-xs hover:shadow-sm relative flex flex-col justify-between"
@@ -341,6 +344,28 @@ export default function KanbanBoard({
                         ) : null;
                       })()}
 
+                      {/* Timestamps: Added & Applied */}
+                      {(added || applied) && (
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mb-2.5 text-[10px] text-stone-400">
+                          {added && (
+                            <span className="inline-flex items-center gap-1">
+                              <Clock className="w-2.5 h-2.5 shrink-0" />
+                              <time dateTime={added.iso} title={`Added ${added.full}`}>
+                                Added {added.label}
+                              </time>
+                            </span>
+                          )}
+                          {applied && (
+                            <span className="inline-flex items-center gap-1 text-[#B34B22] font-medium">
+                              <CheckCircle2 className="w-2.5 h-2.5 shrink-0" />
+                              <time dateTime={applied.iso} title={`Applied ${applied.full}`}>
+                                Applied {applied.label}
+                              </time>
+                            </span>
+                          )}
+                        </div>
+                      )}
+
                       {/* Action Bar */}
                       <div className="pt-2 border-t border-stone-100 flex items-center justify-between gap-1 text-xs">
                         
@@ -396,7 +421,8 @@ export default function KanbanBoard({
                       </div>
 
                     </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
 

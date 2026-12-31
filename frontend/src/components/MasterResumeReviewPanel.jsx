@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { ShieldAlert, CheckCircle2, Sparkles, Wand2, X } from "lucide-react";
+import AiLatencyBadge from "./AiLatencyBadge";
 
 const SEVERITY_STYLES = {
   high: "bg-rose-50 text-rose-700 border-rose-200",
@@ -49,6 +50,7 @@ export default function MasterResumeReviewPanel({
             <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#FDF4EF] text-[#B34B22] border border-[#F2D7C9]">
               Score: {review.overall_score}/100
             </span>
+            <AiLatencyBadge durationMs={review.duration_ms} prefix="Reviewed in" />
           </div>
           <p className="text-xs text-stone-600 mt-1">{review.executive_verdict}</p>
         </div>

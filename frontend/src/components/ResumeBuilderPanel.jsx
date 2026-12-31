@@ -1,18 +1,28 @@
 import React, { useState, useEffect } from "react";
-import { Sparkles, Copy, Check, RefreshCw, Save, Download, Printer, FolderGit2, ExternalLink } from "lucide-react";
+import { Sparkles, Copy, Check, RefreshCw, Save, Download, Printer, FolderGit2, ExternalLink, ArrowUpRight } from "lucide-react";
 import {
   tailorResume,
   getTailoredResume,
   updateTailoredResume,
   refineResumeBullet,
   askResumeCopilot,
+  saveResumeCopilotThreads,
   getResumeExportUrl,
+  saveSkillToBacklog,
 } from "../api";
 import ResumeExperienceEditor from "./ResumeExperienceEditor";
 import ResumeAtsSidebar from "./ResumeAtsSidebar";
 import ResumeLintBanner from "./ResumeLintBanner";
 import MasterAiCoachPanel from "./MasterAiCoachPanel";
+import PromoteToMasterModal from "./PromoteToMasterModal";
 import { applyLintIssueFix, flattenSkillCategories, mergeLiveLintWarnings } from "../types/resume";
+import { sanitizeTailoredExperienceForApi } from "../utils/tailoredResumeActions";
+import {
+  collectLocalResumeThreads,
+  mergeAndDiffThreadsForSync,
+  threadHasPendingDraft,
+} from "../utils/copilotThreads";
+import { formatDurationMs } from "../utils/formatDuration";
 
 const QUALITY_COPILOT_TARGETS = [
   { id: "general", label: "Full Resume" },
@@ -28,7 +38,7 @@ function buildQualityFixPrompt(issues) {
   return [
     "Fix these Pre-Export Quality Checks on my tailored resume WITHOUT inventing employers, dates, or fake metrics:",
     ...list,
-    "IMMEDIATELY return the concrete revised `suggested_summary`, `suggested_experience`, and/or `suggested_skills` so I can review and click Apply to Draft, plus ask any brief follow-up questions if needed.",
+    "DO NOT remove any existing skills or bullets unless I explicitly tell you to remove them. Weave truthful proof directly into actual `bullets` text (never hide it in metadata), and return the concrete revised `suggested_summary`, `suggested_experience`, and/or `suggested_skills`.",
   ].join("\n");
 }
 
@@ -46,7 +56,9 @@ export default function ResumeBuilderPanel({
   const [statusMessage, setStatusMessage] = useState("");
   const [copiedKey, setCopiedKey] = useState(null);
   const [copilotPrompt, setCopilotPrompt] = useState(null);
-  const [isQualityCopilotVisible, setIsQualityCopilotVisible] = useState(false);
+  const [activeQualityIssueId, setActiveQualityIssueId] = useState(null);
+  const [copilotThreads, setCopilotThreads] = useState({});
+  const [showPromoteModal, setShowPromoteModal] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -70,6 +82,117 @@ export default function ResumeBuilderPanel({
     };
   }, [job?.id]);
 
+  useEffect(() => {
+    if (!resume?.id) {
+      setCopilotThreads({});
+      return;
+    }
+    const localThreads = collectLocalResumeThreads(resume.id);
+    const { mergedThreads, threadsToSync } = mergeAndDiffThreadsForSync(
+      resume.copilot_threads,
+      localThreads
+    );
+    setCopilotThreads(mergedThreads);
+    if (Object.keys(threadsToSync).length > 0) {
+      saveResumeCopilotThreads(resume.id, threadsToSync)
+        .then((res) => {
+          if (res?.copilot_threads) {
+            setCopilotThreads((prev) => ({ ...prev, ...res.copilot_threads }));
+          }
+        })
+        .catch(() => {
+          // Keep localStorage cache silently
+        });
+    }
+  }, [resume?.id]);
+
+  const persistQualityThread = (threadKey, sessionData) => {
+    if (!resume?.id || !threadKey) return;
+    setCopilotThreads((prev) => {
+      const next = { ...prev };
+      if (sessionData?.reset) delete next[threadKey];
+      else next[threadKey] = sessionData;
+      return next;
+    });
+    saveResumeCopilotThreads(resume.id, { [threadKey]: sessionData }).catch(() => {
+      // localStorage already holds the cache
+    });
+  };
+
+  const discussedQualityIds = Object.entries(copilotThreads)
+    .filter(
+      ([k, v]) =>
+        k.startsWith("quality:") &&
+        k !== "quality:__all__" &&
+        k !== "quality:__dismissed__" &&
+        Array.isArray(v?.messages) &&
+        v.messages.length > 0
+    )
+    .map(([k]) => k.slice("quality:".length));
+
+  const draftReadyQualityIds = Object.entries(copilotThreads)
+    .filter(
+      ([k, v]) =>
+        k.startsWith("quality:") &&
+        k !== "quality:__all__" &&
+        k !== "quality:__dismissed__" &&
+        threadHasPendingDraft(v)
+    )
+    .map(([k]) => k.slice("quality:".length));
+
+  const localDismissKey = resume?.id ? `cliff.qualityDismissed.v1.${resume.id}` : "";
+  const dbDismissedIds = Array.isArray(copilotThreads["quality:__dismissed__"]?.dismissedIds)
+    ? copilotThreads["quality:__dismissed__"].dismissedIds
+    : [];
+  const localDismissedIds = (() => {
+    if (!localDismissKey) return [];
+    try {
+      const parsed = JSON.parse(window.localStorage.getItem(localDismissKey) || "[]");
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  })();
+  const dismissedQualityIds = Array.from(new Set([...dbDismissedIds, ...localDismissedIds]));
+
+  const handleChangeDismissedQualityIds = (nextIds) => {
+    const clean = Array.from(new Set((nextIds || []).map((id) => String(id || "").trim()).filter(Boolean)));
+    if (localDismissKey) {
+      try {
+        if (clean.length > 0) window.localStorage.setItem(localDismissKey, JSON.stringify(clean));
+        else window.localStorage.removeItem(localDismissKey);
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+    persistQualityThread(
+      "quality:__dismissed__",
+      clean.length > 0 ? { dismissedIds: clean, updated_at: new Date().toISOString() } : { reset: true }
+    );
+  };
+
+  const handleOpenPromoteModal = async () => {
+    if (!resume?.id) return;
+    if (isDirty) {
+      await handleSave();
+    }
+    setShowPromoteModal(true);
+  };
+
+  const handleSaveDroppedSkill = async (skill, category) => {
+    try {
+      await saveSkillToBacklog({
+        skill,
+        category: category || "",
+        drop_reason: "Dropped from tailored resume",
+        source_job: job ? { job_id: job.id, title: job.title, company: job.company, url: job.url } : null,
+      });
+      setStatusMessage(`Saved "${skill}" to CLIFF Academy Reading List.`);
+    } catch (err) {
+      setStatusMessage(err.message || `Failed to save "${skill}" to Reading List.`);
+    }
+  };
+
   const handleGenerate = async () => {
     if (!job?.id) return;
     setIsGenerating(true);
@@ -79,7 +202,8 @@ export default function ResumeBuilderPanel({
       setResume(data);
       setIsDirty(false);
       if (onResumeUpdated) onResumeUpdated();
-      setStatusMessage(`Generated v${data.version || 1} — grounded in your profile.`);
+      const timing = formatDurationMs(data?.duration_ms);
+      setStatusMessage(`Generated v${data.version || 1}${timing ? ` in ${timing}` : ""} — grounded in your profile.`);
     } catch (err) {
       setStatusMessage(err.message || "Failed to generate tailored resume.");
     } finally {
@@ -93,13 +217,22 @@ export default function ResumeBuilderPanel({
     try {
       const updated = await updateTailoredResume(resume.id, {
         tailored_summary: resume.tailored_summary,
-        tailored_experience: resume.tailored_experience,
+        tailored_experience: sanitizeTailoredExperienceForApi(resume.tailored_experience),
         highlighted_skills: resume.highlighted_skills,
         skill_categories: resume.skill_categories,
         match_strategy_notes: resume.match_strategy_notes,
       });
       setResume(updated);
       setIsDirty(false);
+      const nextWarnings = mergeLiveLintWarnings(updated);
+      if (
+        nextWarnings.length === 0 ||
+        (activeQualityIssueId &&
+          activeQualityIssueId !== "__all__" &&
+          !nextWarnings.some((w) => w.id === activeQualityIssueId))
+      ) {
+        setActiveQualityIssueId(null);
+      }
       if (onResumeUpdated) onResumeUpdated();
       setStatusMessage(`Saved! Live ATS score: ${updated.tailored_match_score}%.`);
     } catch (err) {
@@ -193,6 +326,120 @@ export default function ResumeBuilderPanel({
     );
   }
 
+  const handleAcceptQualityDraft = async ({
+    draft_summary,
+    suggested_experience,
+    suggested_skills,
+    skills_to_remove,
+  }) => {
+    const next = { ...resume };
+    if (draft_summary) next.tailored_summary = draft_summary;
+    if (Array.isArray(suggested_experience) && suggested_experience.length > 0) {
+      next.tailored_experience = suggested_experience;
+    }
+    if (Array.isArray(skills_to_remove) && skills_to_remove.length > 0) {
+      const removeSet = new Set(skills_to_remove.map((s) => String(s || "").trim().toLowerCase()));
+      next.highlighted_skills = (next.highlighted_skills || []).filter(
+        (s) => !removeSet.has(String(s || "").trim().toLowerCase())
+      );
+      if (Array.isArray(next.skill_categories)) {
+        next.skill_categories = next.skill_categories.map((cat) => ({
+          ...cat,
+          items: (cat.items || []).filter(
+            (s) => !removeSet.has(String(s || "").trim().toLowerCase())
+          ),
+        }));
+      }
+    }
+    if (Array.isArray(suggested_skills) && suggested_skills.length > 0) {
+      const existing = new Set((next.highlighted_skills || []).map((s) => s.toLowerCase()));
+      const added = suggested_skills.filter((s) => s && !existing.has(s.toLowerCase()));
+      if (added.length > 0) {
+        next.highlighted_skills = [...(next.highlighted_skills || []), ...added];
+        const cats = Array.isArray(next.skill_categories) ? [...next.skill_categories] : [];
+        if (cats.length > 0) {
+          const existingItems = Array.isArray(cats[0].items) ? cats[0].items : [];
+          cats[0] = { ...cats[0], items: [...existingItems, ...added] };
+          next.skill_categories = cats;
+        }
+      }
+    }
+    setIsSaving(true);
+    try {
+      const updated = await updateTailoredResume(resume.id, {
+        tailored_summary: next.tailored_summary,
+        tailored_experience: sanitizeTailoredExperienceForApi(next.tailored_experience),
+        highlighted_skills: next.highlighted_skills,
+        skill_categories: next.skill_categories,
+        match_strategy_notes: next.match_strategy_notes,
+      });
+      setResume(updated);
+      setIsDirty(false);
+      const nextWarnings = mergeLiveLintWarnings(updated);
+      if (
+        nextWarnings.length === 0 ||
+        (activeQualityIssueId &&
+          activeQualityIssueId !== "__all__" &&
+          !nextWarnings.some((w) => w.id === activeQualityIssueId))
+      ) {
+        setActiveQualityIssueId(null);
+      }
+      if (onResumeUpdated) onResumeUpdated();
+      const msg = `Applied & saved! Live ATS score: ${updated.tailored_match_score}%.`;
+      setStatusMessage(msg);
+      return msg;
+    } catch (err) {
+      setResume(next);
+      setIsDirty(true);
+      const errMsg = err.message || "Applied locally — click Save & Re-Score to persist.";
+      setStatusMessage(errMsg);
+      throw new Error(errMsg);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const renderQualityCopilotPanel = (issueKey, title) => (
+    <MasterAiCoachPanel
+      minimal={true}
+      enableModeToggle={true}
+      defaultMode="draft"
+      title={title}
+      storageKey={
+        issueKey === "__all__"
+          ? `cliff.qualityCopilot.v1.${resume.id}`
+          : `cliff.qualityCopilot.v1.${resume.id}.${issueKey.toLowerCase()}`
+      }
+      initialSession={copilotThreads[`quality:${issueKey.toLowerCase()}`] || null}
+      onSessionChange={(sessionData) =>
+        persistQualityThread(`quality:${issueKey.toLowerCase()}`, sessionData)
+      }
+      targets={QUALITY_COPILOT_TARGETS}
+      defaultTarget="general"
+      defaultOpen={true}
+      existingExperience={resume.tailored_experience || []}
+      existingSummary={resume.tailored_summary || ""}
+      existingSkills={resume.highlighted_skills || []}
+      acceptLabel="Apply & Re-Score"
+      startPlaceholder="Ask to fix quality checks, back up skills in bullets, or reframe for IC vs EM..."
+      replyPlaceholder="Reply with details or request another revision..."
+      externalPrompt={copilotPrompt}
+      onConsumeExternalPrompt={() => setCopilotPrompt(null)}
+      onClose={() => setActiveQualityIssueId(null)}
+      onCoachTurn={({ messages, target_section, mode }) =>
+        askResumeCopilot(resume.id, {
+          messages,
+          focus_section: target_section,
+          mode: mode || "draft",
+          current_summary: resume.tailored_summary || "",
+          current_experience: sanitizeTailoredExperienceForApi(resume.tailored_experience),
+          current_skills: resume.highlighted_skills || [],
+        })
+      }
+      onAcceptDraft={handleAcceptQualityDraft}
+    />
+  );
+
   return (
     <div className="space-y-5">
       {/* Toolbar */}
@@ -221,6 +468,14 @@ export default function ResumeBuilderPanel({
           </button>
           {resume.id && (
             <>
+              <button
+                type="button"
+                onClick={handleOpenPromoteModal}
+                className="text-xs font-semibold px-3 py-1.5 rounded-xl bg-[#EFF6F1] hover:bg-[#D4E8DC] text-[#2C6E49] border border-[#C3D9CB] inline-flex items-center gap-1.5 transition-colors"
+              >
+                <ArrowUpRight className="w-3.5 h-3.5" />
+                <span>Promote to Master…</span>
+              </button>
               <a
                 href={getResumeExportUrl(resume.id, "docx")}
                 download
@@ -253,6 +508,11 @@ export default function ResumeBuilderPanel({
 
       <ResumeLintBanner
         warnings={mergeLiveLintWarnings(resume)}
+        activeIssueId={activeQualityIssueId}
+        discussedIssueIds={discussedQualityIds}
+        draftReadyIssueIds={draftReadyQualityIds}
+        dismissedIds={dismissedQualityIds}
+        onChangeDismissedIds={handleChangeDismissedQualityIds}
         onApplyFix={(issue, inputValue) => {
           const patched = applyLintIssueFix(resume, issue, inputValue);
           if (!patched) return;
@@ -262,90 +522,37 @@ export default function ResumeBuilderPanel({
         onFixWithCopilot={
           resume.id
             ? (issues) => {
-                setIsQualityCopilotVisible(true);
+                const isSingle = Array.isArray(issues) && issues.length === 1 && issues[0]?.id;
+                const nextId = isSingle ? issues[0].id : "__all__";
+                if (activeQualityIssueId === nextId) {
+                  setActiveQualityIssueId(null);
+                  return;
+                }
+                setActiveQualityIssueId(nextId);
                 setCopilotPrompt({
                   target: "general",
                   text: buildQualityFixPrompt(issues),
-                  autoSend: true,
+                  autoSend: false,
+                  onlyIfEmpty: true,
+                  focusInput: true,
                 });
               }
             : null
         }
+        renderInlineCopilot={
+          resume.id
+            ? (issue) =>
+                renderQualityCopilotPanel(
+                  issue.id,
+                  `Quality Check AI — ${issue.category_label || "Check"}`
+                )
+            : null
+        }
       />
 
-      {resume.id && isQualityCopilotVisible && (
+      {resume.id && activeQualityIssueId === "__all__" && (
         <div className="space-y-1.5">
-          <div className="flex justify-end">
-            <button
-              type="button"
-              onClick={() => setIsQualityCopilotVisible(false)}
-              className="text-[11px] text-stone-500 hover:text-stone-800 underline"
-            >
-              Hide Quality Co-Pilot
-            </button>
-          </div>
-          <MasterAiCoachPanel
-            title={`Quality Check Co-Pilot — ${job.company}`}
-            subtitle="Review and apply fixes for Pre-Export Quality Checks directly to your tailored resume."
-            storageKey={`cliff.qualityCopilot.v1.${resume.id}`}
-            targets={QUALITY_COPILOT_TARGETS}
-            defaultTarget="general"
-            defaultOpen={true}
-            acceptLabel="Apply & Re-Score"
-            startPlaceholder="Ask to fix quality checks, back up skills in bullets, or reframe for IC vs EM..."
-            replyPlaceholder="Reply with details or request another revision..."
-            externalPrompt={copilotPrompt}
-            onConsumeExternalPrompt={() => setCopilotPrompt(null)}
-            onCoachTurn={({ messages, target_section }) =>
-              askResumeCopilot(resume.id, {
-                messages,
-                focus_section: target_section,
-                current_summary: resume.tailored_summary || "",
-                current_experience: resume.tailored_experience || [],
-                current_skills: resume.highlighted_skills || [],
-              })
-            }
-            onAcceptDraft={async ({ draft_summary, suggested_experience, suggested_skills }) => {
-              const next = { ...resume };
-              if (draft_summary) next.tailored_summary = draft_summary;
-              if (Array.isArray(suggested_experience) && suggested_experience.length > 0) {
-                next.tailored_experience = suggested_experience;
-              }
-              if (Array.isArray(suggested_skills) && suggested_skills.length > 0) {
-                const existing = new Set((next.highlighted_skills || []).map((s) => s.toLowerCase()));
-                const added = suggested_skills.filter((s) => s && !existing.has(s.toLowerCase()));
-                if (added.length > 0) {
-                  next.highlighted_skills = [...(next.highlighted_skills || []), ...added];
-                  const cats = Array.isArray(next.skill_categories) ? [...next.skill_categories] : [];
-                  if (cats.length > 0) {
-                    const existingItems = Array.isArray(cats[0].items) ? cats[0].items : [];
-                    cats[0] = { ...cats[0], items: [...existingItems, ...added] };
-                    next.skill_categories = cats;
-                  }
-                }
-              }
-              setIsSaving(true);
-              try {
-                const updated = await updateTailoredResume(resume.id, {
-                  tailored_summary: next.tailored_summary,
-                  tailored_experience: next.tailored_experience,
-                  highlighted_skills: next.highlighted_skills,
-                  skill_categories: next.skill_categories,
-                  match_strategy_notes: next.match_strategy_notes,
-                });
-                setResume(updated);
-                setIsDirty(false);
-                if (onResumeUpdated) onResumeUpdated();
-                setStatusMessage(`Applied & saved! Live ATS score: ${updated.tailored_match_score}%.`);
-              } catch (err) {
-                setResume(next);
-                setIsDirty(true);
-                setStatusMessage(err.message || "Applied locally — click Save & Re-Score to persist.");
-              } finally {
-                setIsSaving(false);
-              }
-            }}
-          />
+          {renderQualityCopilotPanel("__all__", `Quality Check Co-Pilot — ${job.company}`)}
         </div>
       )}
 
@@ -480,9 +687,24 @@ export default function ResumeBuilderPanel({
               });
               setIsDirty(true);
             }}
+            onSaveDroppedSkill={handleSaveDroppedSkill}
           />
         </div>
       </div>
+
+      {showPromoteModal && resume?.id && (
+        <PromoteToMasterModal
+          resumeId={resume.id}
+          onClose={() => setShowPromoteModal(false)}
+          onPromoted={(res) => {
+            if (res?.resume) setResume(res.resume);
+            if (onResumeUpdated) onResumeUpdated();
+            setStatusMessage(
+              `Promoted ${res.promoted_bullets_count || 0} bullet(s), ${res.promoted_skills_count || 0} skill(s) to Master Resume.`
+            );
+          }}
+        />
+      )}
     </div>
   );
 }

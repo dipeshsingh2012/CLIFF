@@ -13,6 +13,7 @@ export default function ResumeAtsSidebar({
   skillCategories = [],
   matchStrategyNotes = "",
   onChangeSkillCategories,
+  onSaveDroppedSkill = null,
 }) {
   const delta = tailoredScore - baselineScore;
   const categories = ensureSkillCategories(skillCategories, highlightedSkills);
@@ -121,6 +122,7 @@ export default function ResumeAtsSidebar({
         <CategorizedSkillsEditor
           categories={categories}
           onChangeCategories={onChangeSkillCategories}
+          onSaveDroppedSkill={onSaveDroppedSkill}
           maxTotalSkills={80}
           compact
         />

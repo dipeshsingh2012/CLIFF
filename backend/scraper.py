@@ -5,7 +5,10 @@ clean Markdown content extraction, and framing-proxy rewriting
 for integrated in-app browser viewing.
 """
 
+import ipaddress
+import json
 import re
+import socket
 import time
 import logging
 from typing import Dict, Any, Optional
@@ -16,6 +19,88 @@ import lxml.html
 
 logger = logging.getLogger("cliff.scraper")
 logger.setLevel(logging.INFO)
+
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+_BLOCKED_HOSTNAMES = {"localhost", "metadata.google.internal", "metadata"}
+
+
+def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Returns True if an IP address belongs to loopback, private, link-local, or reserved space."""
+    return (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+    )
+
+
+def _validate_public_url(url: str) -> None:
+    """Validates URL scheme and blocks SSRF targets (loopback, RFC1918, link-local, metadata)."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        logger.warning("[Scraper] state=rejected_url url=%s reason=invalid_scheme_or_host", url)
+        raise ValueError("Invalid URL scheme. Must start with http:// or https://")
+
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if host in _BLOCKED_HOSTNAMES or host.endswith((".localhost", ".local", ".internal")):
+        logger.warning("[Scraper] state=blocked_ssrf url=%s host=%s", url, host)
+        raise ValueError("Blocked private or internal URL target.")
+
+    try:
+        ip_literal = ipaddress.ip_address(host)
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        if _is_disallowed_ip(ip_literal):
+            logger.warning("[Scraper] state=blocked_ssrf url=%s ip=%s", url, host)
+            raise ValueError("Blocked private or internal URL target.")
+        return
+
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return
+
+    for info in infos:
+        resolved = ipaddress.ip_address(info[4][0])
+        if _is_disallowed_ip(resolved):
+            logger.warning("[Scraper] state=blocked_ssrf url=%s host=%s resolved_ip=%s", url, host, resolved)
+            raise ValueError("Blocked private or internal URL target.")
+
+
+def _extract_json_ld_job_posting(raw_doc) -> Dict[str, str]:
+    """Extracts structured JobPosting fields from Schema.org JSON-LD script tags."""
+    out = {"title": "", "company": "", "location": "", "description_md": ""}
+    for raw_json in raw_doc.xpath("//script[@type='application/ld+json']/text()"):
+        try:
+            payload = json.loads(raw_json)
+        except Exception:
+            continue
+        items = payload if isinstance(payload, list) else payload.get("@graph", [payload]) if isinstance(payload, dict) else []
+        jp = next((item for item in items if isinstance(item, dict) and item.get("@type") == "JobPosting"), None)
+        if not jp:
+            continue
+        out["title"] = str(jp.get("title") or "").strip()
+        org = jp.get("hiringOrganization")
+        if isinstance(org, dict) and org.get("name"):
+            out["company"] = str(org["name"]).strip()
+        loc = jp.get("jobLocation")
+        primary_loc = loc[0] if isinstance(loc, list) and loc else loc
+        addr = primary_loc.get("address") if isinstance(primary_loc, dict) else None
+        if isinstance(addr, dict):
+            parts = [addr.get("addressLocality"), addr.get("addressRegion"), addr.get("addressCountry")]
+            out["location"] = ", ".join(str(p).strip() for p in parts if p)
+        desc_html = jp.get("description")
+        if isinstance(desc_html, str) and desc_html.strip():
+            try:
+                out["description_md"] = html_to_markdown(lxml.html.fromstring(desc_html))
+            except Exception:
+                out["description_md"] = re.sub(r"<[^>]+>", " ", desc_html).strip()
+        return out
+    return out
 
 # Standard realistic browser headers to avoid trivial bot blocks
 BROWSER_HEADERS = {
@@ -39,12 +124,15 @@ BROWSER_HEADERS = {
 
 def _extract_company_from_url_or_title(url: str, title: str, og_site_name: Optional[str] = None) -> str:
     """Heuristic extraction of company name from URL domain or title."""
-    if og_site_name and og_site_name.lower() not in ["linkedin", "greenhouse", "lever", "workday", "ashby", "rippling"]:
+    if og_site_name and og_site_name.lower() not in [
+        "linkedin", "greenhouse", "lever", "workday", "ashby", "rippling", "naukri", "naukri.com"
+    ]:
         logger.debug(f"[Scraper Extractor] Company resolved from og:site_name: '{og_site_name.strip()}'")
         return og_site_name.strip()
 
     parsed = urlparse(url)
     domain_parts = parsed.netloc.split(".")
+    cleaned_title = re.sub(r"\s*[|\-–—]\s*Naukri\.com.*$", "", title or "", flags=re.IGNORECASE).strip()
 
     # Known ATS domain subdomains: e.g. figma.greenhouse.io or jobs.lever.co/figma
     if "greenhouse.io" in parsed.netloc:
@@ -71,12 +159,17 @@ def _extract_company_from_url_or_title(url: str, title: str, og_site_name: Optio
             company = path_parts[0].replace("-", " ").replace("_", " ").strip().title()
             logger.debug("[Scraper Extractor] Rippling path company extraction: '%s'", company)
             return company
+    elif "naukri.com" in parsed.netloc.lower():
+        dash_parts = [p.strip() for p in cleaned_title.split(" - ") if p.strip()]
+        if len(dash_parts) >= 2 and dash_parts[1].lower() not in ("naukri", "naukri.com"):
+            logger.debug("[Scraper Extractor] Naukri title company extraction: '%s'", dash_parts[1])
+            return dash_parts[1]
 
     # Parse title heuristics: "Job Title at Company", "Company - Job Title", "Job Title | Company"
     delimiters = [" at ", " @ ", " - ", " | ", " – ", " — "]
     for delim in delimiters:
-        if delim in title:
-            parts = title.split(delim)
+        if delim in cleaned_title:
+            parts = cleaned_title.split(delim)
             if delim in [" at ", " @ "]:
                 company = parts[-1].strip().split(" - ")[0].split(" | ")[0].strip()
                 logger.debug(f"[Scraper Extractor] Title delimiter '{delim}' company extraction: '{company}'")
@@ -94,7 +187,7 @@ def _extract_company_from_url_or_title(url: str, title: str, og_site_name: Optio
     # Fallback to main domain name
     if len(domain_parts) >= 2:
         candidate = domain_parts[-2]
-        if candidate not in ["linkedin", "indeed", "glassdoor", "monster", "ziprecruiter"]:
+        if candidate not in ["linkedin", "indeed", "glassdoor", "monster", "ziprecruiter", "naukri"]:
             company = candidate.capitalize()
             logger.debug(f"[Scraper Extractor] Domain fallback company extraction: '{company}'")
             return company
@@ -108,6 +201,7 @@ def _clean_job_title(title: str, company: str) -> str:
     original_title = title
     title = re.sub(r"\s*\|\s*LinkedIn.*$", "", title, flags=re.IGNORECASE)
     title = re.sub(r"\s*-\s*LinkedIn.*$", "", title, flags=re.IGNORECASE)
+    title = re.sub(r"\s*[|\-–—]\s*Naukri\.com.*$", "", title, flags=re.IGNORECASE)
     title = re.sub(r"\s*\|\s*Greenhouse.*$", "", title, flags=re.IGNORECASE)
     title = re.sub(r"\s*\|\s*Lever.*$", "", title, flags=re.IGNORECASE)
     title = re.sub(r"\s*\|\s*Workday.*$", "", title, flags=re.IGNORECASE)
@@ -118,8 +212,10 @@ def _clean_job_title(title: str, company: str) -> str:
         title = title.split(f" at {company}")[0].strip()
     if company and f" @ {company}" in title:
         title = title.split(f" @ {company}")[0].strip()
-    if company and f"{company} - " in title:
-        title = title.replace(f"{company} - ", "").strip()
+    if company and f" - {company}" in title:
+        title = title.split(f" - {company}")[0].strip()
+    if company and title.startswith(f"{company} - "):
+        title = title[len(f"{company} - "):].strip()
 
     cleaned = title.strip() or "Position"
     if cleaned != original_title:
@@ -176,10 +272,8 @@ def html_to_markdown(root_el) -> str:
 async def fetch_and_parse_url(url: str) -> Dict[str, Any]:
     """Fetches a URL and parses it into structured job attributes and clean Markdown."""
     start_time = time.perf_counter()
+    _validate_public_url(url)
     parsed = urlparse(url)
-    if not parsed.scheme or parsed.scheme not in ["http", "https"]:
-        logger.warning(f"[Scraper] Rejected invalid URL scheme: '{url}'")
-        raise ValueError("Invalid URL scheme. Must start with http:// or https://")
 
     # If it is a LinkedIn URL, build candidates starting with the guest API to avoid 429 rate limits
     urls_to_try = [url]
@@ -210,6 +304,10 @@ async def fetch_and_parse_url(url: str) -> Dict[str, Any]:
             try:
                 resp = await client.get(target_candidate)
                 final_url = str(resp.url).lower()
+                _validate_public_url(str(resp.url))
+                if len(resp.content) > MAX_RESPONSE_BYTES:
+                    logger.warning("[Scraper] state=oversized_response url=%s bytes=%s", resp.url, len(resp.content))
+                    raise ValueError("Response exceeded maximum allowed size.")
                 logger.info(f"[Scraper] Received HTTP {resp.status_code} from {resp.url} (bytes={len(resp.content)})")
                 if "linkedin.com/authwall" in final_url or "checkpoint" in final_url or "login" in final_url:
                     logger.warning(f"[Scraper] Authwall/Login wall detected at candidate: {final_url}")
@@ -248,10 +346,12 @@ async def fetch_and_parse_url(url: str) -> Dict[str, Any]:
             pass
     logger.debug(f"[Scraper Sanitizer] Removed {removed_count} script/style/frame elements from DOM.")
 
-    # Extract metadata tags before stripping head
+    # Extract metadata tags & JSON-LD before stripping head
     raw_doc = lxml.html.fromstring(html_text)
+    json_ld = _extract_json_ld_job_posting(raw_doc)
     title_nodes = (
-        raw_doc.xpath("//h2[contains(@class, 'topcard__title')]/text()")
+        raw_doc.xpath("//h1[contains(@class, 'jd-header-title')]/text()")
+        or raw_doc.xpath("//h2[contains(@class, 'topcard__title')]/text()")
         or raw_doc.xpath("//h1[contains(@class, 'topcard__title')]/text()")
         or raw_doc.xpath("//h1/text()")
         or raw_doc.xpath("//title/text()")
@@ -267,21 +367,33 @@ async def fetch_and_parse_url(url: str) -> Dict[str, Any]:
     og_desc_nodes = raw_doc.xpath("//meta[@property='og:description']/@content")
     og_desc = og_desc_nodes[0].strip() if og_desc_nodes else ""
 
-    effective_title = og_title or raw_title
-    company = _extract_company_from_url_or_title(url, effective_title, og_site_name)
+    effective_title = json_ld["title"] or og_title or raw_title
+    company = json_ld["company"] or _extract_company_from_url_or_title(url, effective_title, og_site_name)
 
-    # If company extracted is generic or failed, check topcard organization link
-    if not company or company.lower() in ["linkedin", "position", "company"]:
-        comp_nodes = raw_doc.xpath("//a[contains(@class, 'topcard__org-name-link')]/text()") or raw_doc.xpath("//span[contains(@class, 'topcard__flavor')]/text()")
+    # If company extracted is generic or failed, check Naukri & LinkedIn org links
+    if not company or company.lower() in ["linkedin", "naukri", "naukri.com", "position", "company"]:
+        comp_nodes = (
+            raw_doc.xpath("//div[contains(@class, 'jd-header-comp-name')]//a/text()")
+            or raw_doc.xpath("//a[contains(@class, 'comp-name')]/text()")
+            or raw_doc.xpath("//a[contains(@class, 'topcard__org-name-link')]/text()")
+            or raw_doc.xpath("//span[contains(@class, 'topcard__flavor')]/text()")
+        )
         if comp_nodes and comp_nodes[0].strip():
             company = comp_nodes[0].strip()
 
     job_title = _clean_job_title(effective_title, company)
-    logger.info(f"[Scraper Metadata] Extracted: raw_title='{raw_title}', og_title='{og_title}', company='{company}', cleaned_title='{job_title}'")
+    logger.info(
+        "[Scraper Metadata] raw_title='%s' og_title='%s' company='%s' cleaned_title='%s' json_ld=%s",
+        raw_title, og_title, company, job_title, bool(json_ld["description_md"]),
+    )
 
-    # Specific ATS selector targeting
+    # Specific ATS / Job Board selector targeting
     target_node = None
     selectors = [
+        # Naukri
+        "//div[contains(@class, 'JDC__dang-inner-html')]",
+        "//section[contains(@class, 'job-desc')]",
+        "//div[contains(@class, 'job-desc')]",
         # LinkedIn
         "//div[contains(@class, 'show-more-less-html__markup')]",
         "//div[contains(@class, 'jobs-description__content')]",
@@ -305,27 +417,46 @@ async def fetch_and_parse_url(url: str) -> Dict[str, Any]:
     ]
 
     matched_selector = None
-    for sel in selectors:
-        nodes = doc.xpath(sel)
-        if nodes and len((nodes[0].text_content() or "").strip()) > 150:
-            target_node = nodes[0]
-            matched_selector = sel
-            break
-
-    if target_node is not None:
-        logger.info(f"[Scraper Selectors] Targeted container matched selector: '{matched_selector}'")
+    if len(json_ld["description_md"]) >= 120:
+        markdown_body = json_ld["description_md"]
+        matched_selector = "ld+json:JobPosting"
+        logger.info("[Scraper Selectors] Extracted description via JSON-LD JobPosting.")
     else:
-        logger.info("[Scraper Selectors] No specialized selector matched; falling back to <body>.")
-        target_node = doc.body if doc.body is not None else doc
+        for sel in selectors:
+            nodes = doc.xpath(sel)
+            if nodes and len((nodes[0].text_content() or "").strip()) > 150:
+                target_node = nodes[0]
+                matched_selector = sel
+                break
 
-    markdown_body = html_to_markdown(target_node)
+        if target_node is not None:
+            logger.info("[Scraper Selectors] Targeted container matched selector: '%s'", matched_selector)
+        else:
+            logger.info("[Scraper Selectors] No specialized selector matched; falling back to <body>.")
+            target_node = doc.body if doc.body is not None else doc
+
+        markdown_body = html_to_markdown(target_node)
+
     if len(markdown_body) < 100 and og_desc:
         logger.info(f"[Scraper Markdown] Short container text ({len(markdown_body)} chars); prepending og:description ({len(og_desc)} chars).")
-        markdown_body = f"{og_desc}\n\n{markdown_body}"
+        markdown_body = f"{og_desc}\n\n{markdown_body}".strip()
 
-    # Extract location hints if present in text or topcard
-    loc_nodes = raw_doc.xpath("//span[contains(@class, 'topcard__flavor--bullet')]/text()")
-    if loc_nodes and loc_nodes[0].strip():
+    if "naukri.com" in parsed.netloc.lower() and len(markdown_body) < 120:
+        logger.warning("[Scraper] state=spa_shell_or_blocked url=%s body_len=%s", url, len(markdown_body))
+        raise RuntimeError(
+            "Naukri returned a JavaScript-only page or blocked automated access. "
+            "Open this job in Chrome and click Save Job in the CLIFF Chrome Extension to ingest it."
+        )
+
+    # Extract location hints if present in JSON-LD, Naukri/LinkedIn headers, or text
+    loc_nodes = (
+        raw_doc.xpath("//span[contains(@class, 'jhc__location')]//a/text()")
+        or raw_doc.xpath("//span[contains(@class, 'jhc__location')]/text()")
+        or raw_doc.xpath("//span[contains(@class, 'topcard__flavor--bullet')]/text()")
+    )
+    if json_ld["location"]:
+        location = json_ld["location"]
+    elif loc_nodes and loc_nodes[0].strip():
         location = loc_nodes[0].strip()
     else:
         location = "Remote"
@@ -338,7 +469,18 @@ async def fetch_and_parse_url(url: str) -> Dict[str, Any]:
             location = "Remote"
 
     duration_ms = (time.perf_counter() - start_time) * 1000.0
-    logger.info(f"[Scraper] Successfully parsed {url} in {duration_ms:.1f}ms: title='{job_title}', company='{company}', location='{location}', markdown_len={len(markdown_body)}")
+    desc_preview = " ".join(markdown_body.split())[:140]
+    logger.info(
+        "[Scraper] state=parsed url=%s duration_ms=%.1f selector=%r title=%r company=%r location=%r markdown_len=%s desc_preview=%r",
+        url,
+        duration_ms,
+        matched_selector or "body",
+        job_title,
+        company,
+        location,
+        len(markdown_body),
+        desc_preview,
+    )
 
     return {
         "url": url,

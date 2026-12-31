@@ -22,7 +22,10 @@ import {
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import InAppBrowser from "./InAppBrowser";
+import CompanyReviewCard from "./CompanyReviewCard";
+import TopSkillsCard from "./TopSkillsCard";
 import { parseJobDescriptionForDisplay } from "../utils/jobDescriptionFormatter";
+import { getJobTimestamps } from "../utils/jobTimestamps";
 import { prefetchJobGapOpportunities } from "../api";
 
 function SectionCopyButton({ text, label, className = "" }) {
@@ -95,11 +98,16 @@ export default function JobDetailPage({
 }) {
   const [currentJob, setCurrentJob] = useState(job);
   const [hasCopiedJobId, setHasCopiedJobId] = useState(false);
+  const [hasCopiedApplyUrl, setHasCopiedApplyUrl] = useState(false);
   const [showRawJd, setShowRawJd] = useState(false);
   const [scoreSource, setScoreSource] = useState(() => (job?.tailored_status ? "tailored" : "master"));
   const copyTimeoutRef = useRef(null);
+  const applyCopyTimeoutRef = useRef(null);
 
-  useEffect(() => () => { if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current); }, []);
+  useEffect(() => () => {
+    if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
+    if (applyCopyTimeoutRef.current) clearTimeout(applyCopyTimeoutRef.current);
+  }, []);
 
   // Silently pre-scan Master Resume gap opportunities so results are ready on the next page (Studio)
   const missingSkillsCount = (currentJob?.intelligence?.missing_skills || []).length;
@@ -151,6 +159,29 @@ export default function JobDetailPage({
     }
   };
 
+  const directApplyUrl =
+    typeof currentJob.apply_url === "string" && /^https?:\/\//i.test(currentJob.apply_url.trim())
+      ? currentJob.apply_url.trim()
+      : "";
+  const effectiveApplyUrl = directApplyUrl || currentJob.url || "";
+  const applyButtonLabel = directApplyUrl
+    ? "Apply on Company Site"
+    : currentJob.is_easy_apply && (currentJob.source || "").toLowerCase() === "naukri"
+      ? "Quick Apply on Naukri"
+      : "Apply Now";
+
+  const handleCopyApplyUrl = async () => {
+    if (!effectiveApplyUrl) return;
+    try {
+      await navigator.clipboard.writeText(effectiveApplyUrl);
+      setHasCopiedApplyUrl(true);
+      if (applyCopyTimeoutRef.current) clearTimeout(applyCopyTimeoutRef.current);
+      applyCopyTimeoutRef.current = setTimeout(() => setHasCopiedApplyUrl(false), 1500);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
   return (
     <div className="space-y-5">
       {/* Top Breadcrumb + Page Header Card */}
@@ -179,6 +210,32 @@ export default function JobDetailPage({
                 <FileText className="w-3.5 h-3.5" />
                 <span>{viewTab === "browser" ? "⚡ Job Intelligence" : "📖 Clean Reader"}</span>
               </button>
+            )}
+            {effectiveApplyUrl && (
+              <div className="inline-flex items-center rounded-lg overflow-hidden border border-[#C25E38] shadow-xs">
+                <a
+                  href={effectiveApplyUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex items-center gap-1.5 text-xs font-semibold text-white bg-[#C25E38] hover:bg-[#B34B22] px-3 py-1.5 transition-colors"
+                >
+                  <span>{applyButtonLabel}</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+                <button
+                  type="button"
+                  onClick={handleCopyApplyUrl}
+                  title={hasCopiedApplyUrl ? "Apply link copied!" : "Copy apply link"}
+                  aria-label="Copy apply link"
+                  className={`px-2 py-1.5 text-xs font-semibold border-l border-white/25 transition-colors ${
+                    hasCopiedApplyUrl
+                      ? "bg-[#2C6E49] text-white"
+                      : "bg-[#B34B22] text-white/90 hover:bg-[#9E3F1A] hover:text-white"
+                  }`}
+                >
+                  {hasCopiedApplyUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                </button>
+              </div>
             )}
             {currentJob.url && (
               <a
@@ -253,6 +310,29 @@ export default function JobDetailPage({
             {job.location && <span className="text-xs text-stone-500 flex items-center gap-1"><MapPin className="w-3.5 h-3.5 text-stone-400" />{job.location}</span>}
             {job.applicant_count && <span className="text-xs text-stone-500 flex items-center gap-1"><Users className="w-3.5 h-3.5 text-stone-400" />{job.applicant_count}</span>}
             {job.posted_date && <span className="text-xs text-stone-500 flex items-center gap-1"><Clock className="w-3.5 h-3.5 text-stone-400" />{job.posted_date}</span>}
+            {(() => {
+              const { added, applied } = getJobTimestamps(job);
+              return (
+                <>
+                  {added && (
+                    <span className="text-xs text-stone-500 flex items-center gap-1">
+                      <Clock className="w-3.5 h-3.5 text-stone-400" />
+                      <time dateTime={added.iso} title={`Added ${added.full}`}>
+                        Added {added.label}
+                      </time>
+                    </span>
+                  )}
+                  {applied && (
+                    <span className="text-xs text-[#B34B22] font-medium flex items-center gap-1">
+                      <CheckCircle className="w-3.5 h-3.5 text-[#C25E38]" />
+                      <time dateTime={applied.iso} title={`Applied ${applied.full}`}>
+                        Applied {applied.label}
+                      </time>
+                    </span>
+                  )}
+                </>
+              );
+            })()}
           </div>
           <h1 className="text-2xl font-bold text-stone-900 tracking-tight">{job.title}</h1>
         </div>
@@ -368,6 +448,14 @@ export default function JobDetailPage({
                 ))}
               </div>
             </div>
+
+            <CompanyReviewCard job={currentJob} />
+
+            <TopSkillsCard
+              topSkills={currentJob.top_skills || []}
+              matchedSkills={matchedSkills}
+              source={currentJob.source || ""}
+            />
 
             <div className="space-y-3">
               <h3 className="text-xs font-bold uppercase tracking-wider text-stone-500 flex items-center justify-between">

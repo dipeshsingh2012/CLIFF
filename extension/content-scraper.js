@@ -3,6 +3,11 @@
   console.log("[CLIFF] Content Scraper initialized on", window.location.href);
 
   const API_BASE = "https://cliff-backend-prod-gimnyg4ehq-uc.a.run.app/api";
+  const CLIFF_APP_BASE = "http://localhost:8080";
+
+  function buildCliffJobUrl(jobId) {
+    return jobId ? `${CLIFF_APP_BASE}/jobs/${encodeURIComponent(String(jobId))}` : CLIFF_APP_BASE;
+  }
 
   function detectSourcePlatform(hostname) {
     if (window.__CLIFF_ATS_SELECTORS__) {
@@ -40,6 +45,10 @@
       if (host === "ats.rippling.com") {
         const cleanPath = urlObj.pathname.replace(/\/(?:application|apply)\/?$/i, "").replace(/\/+$/, "");
         return `${urlObj.origin}${cleanPath}`;
+      }
+      if (host === "naukri.com" || host.endsWith(".naukri.com")) {
+        const cleanPath = urlObj.pathname.replace(/\/+$/, "");
+        return `https://www.naukri.com${cleanPath}`;
       }
       return `${urlObj.origin}${urlObj.pathname.replace(/\/+$/, "")}`;
     } catch (err) {
@@ -92,6 +101,38 @@
     return out;
   }
 
+  function extractNaukriFields(platformCfg) {
+    const out = { location: "", salaryRange: "", postedDate: "", applicantCount: "", keySkills: [] };
+    if (!platformCfg) return out;
+    const selApi = window.__CLIFF_ATS_SELECTORS__;
+    const locHit = selApi?.queryFirst(platformCfg.locationSelectors);
+    if (locHit?.el?.innerText?.trim()) out.location = locHit.el.innerText.trim();
+
+    const salHit = selApi?.queryFirst(platformCfg.salarySelectors);
+    const salText = salHit?.el?.innerText?.trim() || "";
+    if (salText && !/not\s+disclosed/i.test(salText)) out.salaryRange = salText;
+
+    for (const sel of platformCfg.statsSelectors || []) {
+      document.querySelectorAll(sel).forEach((el) => {
+        const txt = (el.innerText || "").replace(/\s+/g, " ").trim();
+        if (!out.postedDate && /posted|ago/i.test(txt)) out.postedDate = txt;
+        else if (!out.applicantCount && /applicant/i.test(txt)) out.applicantCount = txt;
+      });
+    }
+
+    const seen = new Set();
+    for (const sel of platformCfg.keySkillSelectors || []) {
+      document.querySelectorAll(sel).forEach((el) => {
+        const skill = (el.innerText || "").replace(/\s+/g, " ").trim();
+        if (skill && skill.length <= 60 && !seen.has(skill.toLowerCase())) {
+          seen.add(skill.toLowerCase());
+          out.keySkills.push(skill);
+        }
+      });
+    }
+    return out;
+  }
+
   function extractJobDetails() {
     let title = "";
     let company = "";
@@ -109,6 +150,9 @@
     let companySize = "";
     let companyIndustry = "";
     let hiringManager = null;
+    let applyUrl = "";
+    let topSkills = [];
+    let companyReviews = {};
 
     // 0. Scope to active job detail container (crucial for LinkedIn /jobs/search/ two-column layouts)
     const detailPane = 
@@ -168,6 +212,45 @@
       if (!companyLogo && ats.companyLogo) companyLogo = ats.companyLogo;
       if (ats.rawDescription && ats.rawDescription.length > rawDescription.length) {
         rawDescription = ats.rawDescription;
+      }
+      if (sourcePlatform === "Naukri") {
+        const selApi = window.__CLIFF_ATS_SELECTORS__;
+        const platformCfg = selApi?.detectPlatform(window.location.hostname);
+        const nkDom = extractNaukriFields(platformCfg);
+        const nkText = selApi?.extractNaukriTextFields
+          ? selApi.extractNaukriTextFields(document.body?.innerText || "")
+          : null;
+
+        if (!title && nkText?.title) title = nkText.title;
+        if (!company && nkText?.company) company = nkText.company;
+        if (!location) location = nkDom.location || nkText?.location || "";
+        if (!salaryRange) salaryRange = nkDom.salaryRange || nkText?.salaryRange || "";
+        if (!postedDate) postedDate = nkDom.postedDate || nkText?.postedDate || "";
+        if (!applicantCount) applicantCount = nkDom.applicantCount || nkText?.applicantCount || "";
+        if (!companySize && nkText?.companySize) companySize = nkText.companySize;
+        if (!companyIndustry && nkText?.companyIndustry) companyIndustry = nkText.companyIndustry;
+        if (!isEasyApply && nkText?.isEasyApply) isEasyApply = true;
+        if (nkText?.description && nkText.description.length >= 120 && rawDescription.length < 160) {
+          rawDescription = nkText.description;
+        }
+        const mergedSkills = nkDom.keySkills.length > 0 ? nkDom.keySkills : (nkText?.keySkills || []);
+        if (mergedSkills.length > 0) {
+          topSkills = mergedSkills;
+          if (rawDescription && !/key skills:/i.test(rawDescription)) {
+            rawDescription = `${rawDescription}\n\nKey Skills: ${mergedSkills.join(", ")}`.trim();
+          }
+        }
+        const nkLinks = selApi?.extractNaukriDomLinks ? selApi.extractNaukriDomLinks(document) : null;
+        if (nkLinks) {
+          if (!companyUrl && nkLinks.companyUrl) companyUrl = nkLinks.companyUrl;
+          if (!applyUrl && nkLinks.applyUrl) applyUrl = nkLinks.applyUrl;
+          if (nkLinks.companyReviews && Object.keys(nkLinks.companyReviews).length > 0) {
+            companyReviews = { ...nkLinks.companyReviews };
+          }
+        }
+        if (nkText?.companyRating && !companyReviews.rating) {
+          companyReviews = { ...companyReviews, rating: nkText.companyRating, source: companyReviews.source || "Naukri" };
+        }
       }
     }
 
@@ -409,11 +492,14 @@
     const selApi = window.__CLIFF_ATS_SELECTORS__;
     const titleMeta = selApi?.parseDocumentTitle ? selApi.parseDocumentTitle(document.title) : null;
     if (!title) {
-      if (titleMeta?.title) {
+      if (titleMeta?.title && !/^naukri(?:\.com|\s+toptier|\s+360)?$/i.test(titleMeta.title)) {
         title = titleMeta.title;
       } else {
         const docTitle = document.title.split("|")[0].split("-")[0].trim();
-        title = !/^\d+\s+jobs?\b/i.test(docTitle) ? docTitle : "Job Opportunity";
+        title =
+          !/^\d+\s+jobs?\b/i.test(docTitle) && !/^naukri(?:\.com|\s+toptier|\s+360)?$/i.test(docTitle)
+            ? docTitle
+            : "Job Opportunity";
       }
     }
     if (!company && titleMeta?.company) {
@@ -459,11 +545,14 @@
       company_size: companySize,
       company_industry: companyIndustry,
       hiring_manager: hiringManager,
+      apply_url: applyUrl,
+      top_skills: topSkills,
+      company_reviews: companyReviews,
       source: sourcePlatform
     };
   }
 
-  function cacheJobContext(jobData, savedJobId = null) {
+  function cacheJobContext(jobData, savedJobId = null, matchScore = null) {
     try {
       if (!chrome?.storage?.local || !jobData?.url) return;
       const jdText = String(jobData.raw_description || "").trim();
@@ -475,6 +564,7 @@
         const prev = map[key] || {};
         map[key] = {
           job_id: savedJobId ?? prev.job_id ?? null,
+          match_score: matchScore ?? prev.match_score ?? null,
           title: jobData.title || prev.title || "",
           company: jobData.company || prev.company || "",
           jd_text: (jdText || prev.jd_text || "").slice(0, 12000),
@@ -496,7 +586,11 @@
     }
   }
 
+  let isSavingJob = false;
+
   async function handleSaveJob() {
+    if (isSavingJob) return;
+    isSavingJob = true;
     const dock = window.__CLIFF_DOCK__;
     const jobData = extractJobDetails();
     cacheJobContext(jobData);
@@ -534,15 +628,19 @@
       }
 
       const savedJobId = result.job?.id ?? result.id ?? null;
+      const score = result.job?.match_score ?? result.intelligence?.match_score ?? 80;
+      const cliffJobUrl = buildCliffJobUrl(savedJobId);
       if (savedJobId) {
-        cacheJobContext(jobData, savedJobId);
+        cacheJobContext(jobData, savedJobId, score);
       }
-      const score = result.job?.match_score || result.intelligence?.match_score || 80;
+      const toastLabel =
+        result.action === "unchanged" ? `✓ Already in CLIFF (${score}% Match)` : `✓ Saved to CLIFF (${score}% Match)`;
       dock?.setActionBusy("save-job", "");
-      dock?.showToast(`✓ Saved (${score}% Match)`, {
+      applySavedDockState(savedJobId, score);
+      dock?.showToast(toastLabel, {
         color: "#34d399",
-        linkHref: "http://localhost:8080",
-        linkText: "Dashboard",
+        linkHref: cliffJobUrl,
+        linkText: "Open in CLIFF ↗",
         durationMs: 4500,
       });
     } catch (err) {
@@ -552,17 +650,50 @@
         color: "#f87171",
         durationMs: 3500,
       });
+    } finally {
+      isSavingJob = false;
+    }
+  }
+
+  function applySavedDockState(savedJobId, score) {
+    const dock = window.__CLIFF_DOCK__;
+    if (!dock) return;
+    const savedLabel = typeof score === "number" ? `✓ Saved (${score}%)` : "✓ Saved";
+    dock.updateAction?.("save-job", { label: savedLabel, primary: false, variant: "success" });
+    dock.registerAction({
+      id: "open-cliff",
+      label: "Open in CLIFF ↗",
+      href: buildCliffJobUrl(savedJobId),
+      order: 2,
+    });
+  }
+
+  function restoreSavedDockStateForUrl(canonicalUrl) {
+    try {
+      if (!chrome?.storage?.local || !canonicalUrl) return;
+      chrome.storage.local.get(["cliff_cached_jds"], (res) => {
+        if (chrome.runtime?.lastError) return;
+        const entry = res?.cliff_cached_jds?.[canonicalUrl];
+        if (entry?.job_id) {
+          applySavedDockState(entry.job_id, entry.match_score);
+        }
+      });
+    } catch (err) {
+      console.warn("[CLIFF Scraper] Failed to restore saved dock state:", err?.message || err);
     }
   }
 
   // Register "Save Job" action in the unified CLIFF floating dock & cache JD for cross-tab autofill
   function registerDockSaveAction() {
+    let jobData = null;
     try {
-      cacheJobContext(extractJobDetails());
+      jobData = extractJobDetails();
+      cacheJobContext(jobData);
     } catch (err) {
       console.warn("[CLIFF Scraper] Initial JD cache extraction failed:", err?.message || err);
     }
     if (!window.__CLIFF_DOCK__) return;
+    window.__CLIFF_DOCK__.removeAction?.("open-cliff");
     window.__CLIFF_DOCK__.registerAction({
       id: "save-job",
       label: "Save Job",
@@ -570,6 +701,7 @@
       order: 1,
       onClick: handleSaveJob,
     });
+    restoreSavedDockStateForUrl(jobData?.url || canonicalizeJobUrl(window.location.href));
   }
 
   // Run on page load and observe DOM changes (for LinkedIn / ATS single-page navigation)

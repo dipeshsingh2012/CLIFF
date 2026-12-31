@@ -156,6 +156,31 @@
         border-color: #2dd4bf;
         color: #022c22;
       }
+      .btn.success {
+        background: rgba(16, 185, 129, 0.16);
+        border-color: rgba(52, 211, 153, 0.65);
+        color: #6ee7b7;
+        font-weight: 700;
+      }
+      .btn.success:hover:not(:disabled) {
+        background: rgba(16, 185, 129, 0.28);
+        border-color: #34d399;
+        color: #ecfdf5;
+      }
+      .btn.link-btn {
+        display: inline-flex;
+        align-items: center;
+        text-decoration: none;
+        background: rgba(56, 189, 248, 0.14);
+        border-color: rgba(56, 189, 248, 0.55);
+        color: #7dd3fc;
+        font-weight: 700;
+      }
+      .btn.link-btn:hover {
+        background: rgba(56, 189, 248, 0.28);
+        border-color: #38bdf8;
+        color: #f0f9ff;
+      }
       .btn:disabled {
         opacity: 0.7;
         cursor: wait;
@@ -303,9 +328,21 @@
     actionsEl.replaceChildren();
     const sorted = Array.from(state.actions.values()).sort((a, b) => (a.order || 0) - (b.order || 0));
     sorted.forEach((action) => {
+      if (action.href && /^https?:\/\//i.test(action.href)) {
+        const link = document.createElement("a");
+        link.className = "btn link-btn";
+        link.href = action.href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = action.label;
+        link.dataset.actionId = action.id;
+        actionsEl.appendChild(link);
+        return;
+      }
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = action.primary ? "btn primary" : "btn";
+      const variantClass = action.variant ? ` ${action.variant}` : action.primary ? " primary" : "";
+      btn.className = `btn${variantClass}`;
       btn.textContent = action.busyLabel || action.label;
       btn.disabled = Boolean(action.busyLabel);
       btn.dataset.actionId = action.id;
@@ -316,12 +353,24 @@
     });
   }
 
-  function registerAction({ id, label, primary = false, order = 10, onClick }) {
+  function registerAction({ id, label, primary = false, variant = "", href = "", order = 10, onClick }) {
     if (!id || !label) return;
-    state.actions.set(id, { id, label, primary, order, onClick, busyLabel: "" });
+    state.actions.set(id, { id, label, primary, variant, href, order, onClick, busyLabel: "" });
     if (ensureMounted()) {
       renderActions();
     }
+  }
+
+  function updateAction(id, patch = {}) {
+    const action = state.actions.get(id);
+    if (!action) return;
+    Object.assign(action, patch);
+    renderActions();
+  }
+
+  function removeAction(id) {
+    if (!state.actions.delete(id)) return;
+    renderActions();
   }
 
   function setActionBusy(id, busyLabel) {
@@ -383,6 +432,8 @@
   window.__CLIFF_DOCK__ = {
     ensureMounted,
     registerAction,
+    updateAction,
+    removeAction,
     setActionBusy,
     setStatusIndicator,
     showToast,

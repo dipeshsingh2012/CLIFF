@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Plus, X, ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Trash2 } from "lucide-react";
+import { Plus, X, ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Trash2, Bookmark } from "lucide-react";
 import { MAX_SKILL_CATEGORIES, MAX_TOTAL_SKILLS, flattenSkillCategories } from "../types/resume";
 import {
   addSkillsToCategory,
@@ -13,6 +13,7 @@ import {
 export default function CategorizedSkillsEditor({
   categories = [],
   onChangeCategories,
+  onSaveDroppedSkill = null,
   compact = false,
   maxTotalSkills = MAX_TOTAL_SKILLS,
 }) {
@@ -196,6 +197,20 @@ export default function CategorizedSkillsEditor({
                     >
                       <ArrowRight className="w-2.5 h-2.5" />
                     </button>
+                    {onSaveDroppedSkill && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSaveDroppedSkill(skill, cat.category || "");
+                          handleDeleteChip(catIdx, itemIdx);
+                        }}
+                        title={`Drop "${skill}" from tailored resume & save to Reading List`}
+                        aria-label={`Save ${skill} to Reading List and remove`}
+                        className="text-stone-400 hover:text-[#C25E38]"
+                      >
+                        <Bookmark className="w-2.5 h-2.5" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => handleDeleteChip(catIdx, itemIdx)}
