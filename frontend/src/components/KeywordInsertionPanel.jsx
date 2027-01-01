@@ -1,445 +1,128 @@
-import React, { useState, useEffect } from "react";
-import { Sparkles, RefreshCw } from "lucide-react";
-import {
-  tailorResume,
-  getTailoredResume,
-  updateTailoredResume,
-  askResumeCopilot,
-  saveResumeCopilotThreads,
-} from "../api";
-import GapOpportunitiesCard from "./GapOpportunitiesCard";
-import MasterAiCoachPanel from "./MasterAiCoachPanel";
-import { ensureSkillCategories, flattenSkillCategories } from "../types/resume";
-import {
-  addKeywordToCategories,
-  sanitizeTailoredExperienceForApi,
-} from "../utils/tailoredResumeActions";
-import {
-  collectLocalResumeThreads,
-  mergeAndDiffThreadsForSync,
-  threadHasPendingDraft,
-} from "../utils/copilotThreads";
-import { formatDurationMs } from "../utils/formatDuration";
+import React, { useState } from 'react';
+import { Copy, CheckCircle, AlertCircle, Target, FileText, Sparkles } from 'lucide-react';
 
-const STUDIO_COPILOT_TARGETS = [
-  { id: "general", label: "Full Resume" },
-];
+const KeywordCard = ({ insight, onCopy }) => {
+  const [copied, setCopied] = useState(false);
 
-function buildGapInsertionPrompt(opportunities) {
-  const lines = (opportunities || []).map((opp, idx) => {
-    const quote = opp.existing_text ? ` | Existing: "${opp.existing_text}"` : "";
-    const q = opp.clarifying_question ? ` | Check: ${opp.clarifying_question}` : "";
-    return `${idx + 1}. Skill "${opp.skill}" -> ${opp.target_label}${quote} | Angle: ${opp.proposed_angle}${q}`;
-  });
-  return [
-    "Truthfully weave these exact missing JD keywords into my existing tailored resume WITHOUT inventing new projects, roles, or fake metrics:",
-    ...lines,
-    "IMMEDIATELY return the updated `suggested_experience` (weaving each exact keyword into the specified existing role/bullet) AND include those exact keywords in `suggested_skills` so I can preview and click Save to Tailored Resume — plus ask any brief follow-up questions if you want me to refine specific details first.",
-  ].join("\n");
-}
-
-function buildOpportunityDiscussionPrompt(opp) {
-  const parts = [
-    `Let's discuss how to truthfully cover the missing keyword "${opp.skill}" under ${opp.target_label}.`,
-  ];
-  if (opp.existing_text) {
-    parts.push(`Existing resume text: "${opp.existing_text}"`);
-  }
-  if (opp.proposed_angle) {
-    parts.push(`Suggested angle: ${opp.proposed_angle}`);
-  }
-  if (opp.clarifying_question) {
-    parts.push(`Question to think through: ${opp.clarifying_question}`);
-  }
-  parts.push("Here is my real experience with this (let's discuss first, then draft the story when I say so): ");
-  return parts.join("\n");
-}
-
-export default function KeywordInsertionPanel({
-  job,
-  onOpenResume,
-  onOpenRoadmap,
-  onResumeUpdated = null,
-  onHeaderMetaChange = null,
-}) {
-  const [resume, setResume] = useState(null);
-  const [isLoading, setIsLoading] = useState(false);
-  const [isGenerating, setIsGenerating] = useState(false);
-  const [isSaving, setIsSaving] = useState(false);
-  const [statusMessage, setStatusMessage] = useState("");
-  const [copilotPrompt, setCopilotPrompt] = useState(null);
-  const [activeDiscussSkill, setActiveDiscussSkill] = useState(null);
-  const [showBulkCopilot, setShowBulkCopilot] = useState(false);
-  const [inProgressSkills, setInProgressSkills] = useState([]);
-  const [copilotThreads, setCopilotThreads] = useState({});
-  const [hasUnsavedCopilotDraft, setHasUnsavedCopilotDraft] = useState(false);
-
-  const missingSkills = job?.intelligence?.missing_skills || [];
-
-  useEffect(() => {
-    let cancelled = false;
-    async function loadSaved() {
-      if (!job?.id) return;
-      setIsLoading(true);
-      setStatusMessage("");
-      try {
-        const saved = await getTailoredResume(job.id);
-        if (!cancelled) setResume(saved);
-      } catch {
-        if (!cancelled) setResume(null);
-      } finally {
-        if (!cancelled) setIsLoading(false);
-      }
-    }
-    loadSaved();
-    return () => {
-      cancelled = true;
-    };
-  }, [job?.id]);
-
-  useEffect(() => {
-    if (!resume?.id) {
-      setCopilotThreads({});
-      return;
-    }
-    const localThreads = collectLocalResumeThreads(resume.id);
-    const { mergedThreads, threadsToSync } = mergeAndDiffThreadsForSync(
-      resume.copilot_threads,
-      localThreads
-    );
-    setCopilotThreads(mergedThreads);
-    const syncKeys = Object.keys(threadsToSync);
-    if (syncKeys.length > 0) {
-      saveResumeCopilotThreads(resume.id, threadsToSync)
-        .then((res) => {
-          if (res?.copilot_threads) {
-            setCopilotThreads((prev) => ({ ...prev, ...res.copilot_threads }));
-          }
-          setStatusMessage(`Synced ${syncKeys.length} chat thread(s) to database.`);
-        })
-        .catch(() => {
-          // Keep localStorage fallback silently if backend not yet migrated
-        });
-    }
-  }, [resume?.id]);
-
-  const persistThreadToDb = (threadKey, sessionData) => {
-    if (!resume?.id || !threadKey) return;
-    setCopilotThreads((prev) => {
-      const next = { ...prev };
-      if (sessionData?.reset) delete next[threadKey];
-      else next[threadKey] = sessionData;
-      return next;
-    });
-    saveResumeCopilotThreads(resume.id, { [threadKey]: sessionData }).catch(() => {
-      // localStorage already holds the cache
-    });
+  const handleCopy = () => {
+    navigator.clipboard.writeText(insight.ai_recommendation);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+    if (onCopy) onCopy(insight.ai_recommendation);
   };
 
-  const discussedSkills = Object.entries(copilotThreads)
-    .filter(([k, v]) => k.startsWith("keyword:") && k !== "keyword:__bulk__" && Array.isArray(v?.messages) && v.messages.length > 0)
-    .map(([k]) => k.slice("keyword:".length));
-
-  const unappliedDraftSkills = Object.entries(copilotThreads)
-    .filter(([k, v]) => k.startsWith("keyword:") && k !== "keyword:__bulk__" && threadHasPendingDraft(v))
-    .map(([k]) => k.slice("keyword:".length));
-
-  useEffect(() => {
-    if (!onHeaderMetaChange) return;
-    onHeaderMetaChange({
-      version: resume?.version || null,
-      liveAtsScore: resume?.tailored_match_score ?? null,
-      isSaving,
-      statusMessage,
-      hasUnsavedCopilotDraft,
-    });
-  }, [resume?.version, resume?.tailored_match_score, isSaving, statusMessage, hasUnsavedCopilotDraft, onHeaderMetaChange]);
-
-  const handleGenerateAndLaunch = async (chosen, { autoSend = true, discussionOpp = null } = {}) => {
-    if (!job?.id) return;
-    setIsGenerating(true);
-    setStatusMessage("");
-    try {
-      const data = await tailorResume({ job_id: job.id });
-      setResume(data);
-      if (onResumeUpdated) onResumeUpdated();
-      const timing = formatDurationMs(data?.duration_ms);
-      setStatusMessage(
-        `Generated v${data.version || 1}${timing ? ` in ${timing}` : ""} — ready for interactive keyword insertion.`
-      );
-      if (data?.id && discussionOpp) {
-        setShowBulkCopilot(false);
-        setActiveDiscussSkill(discussionOpp.skill);
-        setCopilotPrompt({
-          target: "general",
-          text: buildOpportunityDiscussionPrompt(discussionOpp),
-          autoSend: false,
-          onlyIfEmpty: true,
-          focusInput: true,
-        });
-      } else if (data?.id && Array.isArray(chosen) && chosen.length > 0) {
-        setActiveDiscussSkill(null);
-        setShowBulkCopilot(true);
-        setInProgressSkills(chosen.map((o) => o.skill));
-        setCopilotPrompt({ target: "general", text: buildGapInsertionPrompt(chosen), autoSend });
-      }
-    } catch (err) {
-      setStatusMessage(err.message || "Failed to generate baseline tailored resume.");
-    } finally {
-      setIsGenerating(false);
-    }
-  };
-
-  const handleApplyInteractive = (chosen) => {
-    if (!chosen || chosen.length === 0) return;
-    if (resume?.id) {
-      setActiveDiscussSkill(null);
-      setShowBulkCopilot(true);
-      setInProgressSkills(chosen.map((o) => o.skill));
-      setCopilotPrompt({ target: "general", text: buildGapInsertionPrompt(chosen), autoSend: true });
-    } else {
-      handleGenerateAndLaunch(chosen, { autoSend: true });
-    }
-  };
-
-  const handleDiscussOpportunity = (opp) => {
-    if (!opp) return;
-    if (activeDiscussSkill === opp.skill) {
-      setActiveDiscussSkill(null);
-      return;
-    }
-    setShowBulkCopilot(false);
-    if (resume?.id) {
-      setActiveDiscussSkill(opp.skill);
-      setCopilotPrompt({
-        target: "general",
-        text: buildOpportunityDiscussionPrompt(opp),
-        autoSend: false,
-        onlyIfEmpty: true,
-        focusInput: true,
-      });
-    } else {
-      handleGenerateAndLaunch([], { autoSend: false, discussionOpp: opp });
-    }
-  };
-
-  const handleAddGenuineGapsToResume = async (skillsToAdd) => {
-    if (!skillsToAdd || skillsToAdd.length === 0 || !job?.id) return;
-    setIsSaving(true);
-    setStatusMessage("");
-    try {
-      let targetResume = resume;
-      if (!targetResume?.id) {
-        targetResume = await tailorResume({ job_id: job.id });
-      }
-      let nextCats = ensureSkillCategories(
-        targetResume.skill_categories,
-        targetResume.highlighted_skills
-      );
-      for (const sk of skillsToAdd) {
-        nextCats = addKeywordToCategories(nextCats, sk);
-      }
-      const nextFlat = flattenSkillCategories(nextCats);
-      const updated = await updateTailoredResume(targetResume.id, {
-        tailored_summary: targetResume.tailored_summary,
-        tailored_experience: sanitizeTailoredExperienceForApi(targetResume.tailored_experience),
-        highlighted_skills: nextFlat,
-        skill_categories: nextCats,
-        match_strategy_notes: targetResume.match_strategy_notes,
-      });
-      setResume(updated);
-      if (onResumeUpdated) onResumeUpdated();
-      setStatusMessage(
-        `Added ${skillsToAdd.length} skill(s) to tailored resume! Live ATS score: ${updated.tailored_match_score}%.`
-      );
-    } catch (err) {
-      setStatusMessage(err.message || "Failed to add skills to tailored resume.");
-    } finally {
-      setIsSaving(false);
-    }
-  };
-
-  const handleAcceptCopilotDraft = async ({ draft_summary, suggested_experience, suggested_skills }) => {
-    if (!resume?.id) return;
-    const next = { ...resume };
-    if (draft_summary) next.tailored_summary = draft_summary;
-    if (Array.isArray(suggested_experience) && suggested_experience.length > 0) {
-      next.tailored_experience = suggested_experience;
-    }
-    const skillsToEnsure = [
-      ...(Array.isArray(suggested_skills) ? suggested_skills : []),
-      ...(Array.isArray(inProgressSkills) ? inProgressSkills : []),
-      ...(activeDiscussSkill ? [activeDiscussSkill] : []),
-    ].filter((s) => typeof s === "string" && s.trim());
-    if (skillsToEnsure.length > 0) {
-      let nextCats = ensureSkillCategories(next.skill_categories, next.highlighted_skills);
-      for (const sk of skillsToEnsure) {
-        nextCats = addKeywordToCategories(nextCats, sk);
-      }
-      next.skill_categories = nextCats;
-      next.highlighted_skills = flattenSkillCategories(nextCats);
-    }
-    setIsSaving(true);
-    try {
-      const updated = await updateTailoredResume(resume.id, {
-        tailored_summary: next.tailored_summary,
-        tailored_experience: sanitizeTailoredExperienceForApi(next.tailored_experience),
-        highlighted_skills: next.highlighted_skills,
-        skill_categories: next.skill_categories,
-        match_strategy_notes: next.match_strategy_notes,
-      });
-      setResume(updated);
-      setInProgressSkills([]);
-      setHasUnsavedCopilotDraft(false);
-      if (onResumeUpdated) onResumeUpdated();
-      const msg = `Saved to tailored resume! Live ATS score: ${updated.tailored_match_score}%.`;
-      setStatusMessage(msg);
-      return msg;
-    } catch (err) {
-      setResume(next);
-      setInProgressSkills([]);
-      const errMsg = err.message || "Applied locally, but failed to save to server.";
-      setStatusMessage(errMsg);
-      throw new Error(errMsg);
-    } finally {
-      setIsSaving(false);
-    }
+  const getScoreColor = (score) => {
+    if (score >= 0.8) return 'text-green-600 bg-green-50 border-green-200';
+    if (score >= 0.4) return 'text-yellow-600 bg-yellow-50 border-yellow-200';
+    return 'text-red-600 bg-red-50 border-red-200';
   };
 
   return (
-    <div className="space-y-4">
-      {isGenerating && (
-        <div className="bg-white border border-stone-200 rounded-2xl p-6 flex items-center justify-center gap-3 text-xs text-stone-600 shadow-xs">
-          <RefreshCw className="w-4 h-4 text-[#C25E38] animate-spin" />
-          <span>Building baseline tailored resume for {job.company} before starting interactive insertion...</span>
-        </div>
-      )}
-
-      {unappliedDraftSkills.length > 0 && (
-        <div className="bg-amber-50 border border-amber-200 rounded-2xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
-          <span className="font-semibold">
-            Unapplied Co-Pilot draft(s) saved in chat ({unappliedDraftSkills.length}): click a skill to review &amp; save to your tailored resume.
+    <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden mb-4 transition-all hover:shadow-md">
+      {/* Header */}
+      <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between bg-slate-50/50">
+        <div className="flex items-center gap-2">
+          <span className={`text-xs font-bold px-2 py-1 rounded-full border ${getScoreColor(insight.match_score)}`}>
+            {Math.round(insight.match_score * 100)}% Match
           </span>
-          <div className="flex flex-wrap gap-1.5">
-            {unappliedDraftSkills.map((sk) => (
-              <button
-                key={sk}
-                type="button"
-                onClick={() => {
-                  setShowBulkCopilot(false);
-                  setActiveDiscussSkill(sk);
-                }}
-                className="text-[11px] font-bold px-2.5 py-0.5 rounded-lg bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 transition-colors"
-              >
-                {sk}
-              </button>
-            ))}
+          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
+            {insight.category}
+          </span>
+        </div>
+        <h3 className="font-bold text-slate-800 text-lg">{insight.keyword}</h3>
+      </div>
+
+      <div className="p-4 space-y-4">
+        {/* JD Context Section */}
+        <div className="flex gap-3">
+          <div className="mt-1">
+            <Target className="w-4 h-4 text-blue-500" />
+          </div>
+          <div className="flex-1">
+            <p className="text-[10px] font-bold text-slate-400 uppercase mb-1 tracking-tight">What JD Says / Expects</p>
+            <p className="text-sm text-slate-700 italic leading-relaxed">
+              "{insight.jd_context}"
+            </p>
           </div>
         </div>
-      )}
 
-      <GapOpportunitiesCard
-        key={job.id}
-        job={job}
-        missingSkills={missingSkills}
-        tailoredResume={resume}
-        inProgressSkills={inProgressSkills}
-        hasDraft={Boolean(resume?.id)}
-        onApplyInteractive={handleApplyInteractive}
-        onDiscussOpportunity={handleDiscussOpportunity}
-        activeDiscussSkill={activeDiscussSkill}
-        discussedSkills={discussedSkills}
-        renderInlineCopilot={(opp) =>
-          resume?.id ? (
-            <MasterAiCoachPanel
-              minimal={true}
-              enableModeToggle={true}
-              defaultMode="discuss"
-              title={`Discuss "${opp.skill}" with AI`}
-              storageKey={`cliff.resumeCopilot.v1.${resume.id}.${opp.skill.toLowerCase()}`}
-              initialSession={copilotThreads[`keyword:${opp.skill.toLowerCase()}`] || null}
-              onSessionChange={(sessionData) =>
-                persistThreadToDb(`keyword:${opp.skill.toLowerCase()}`, sessionData)
-              }
-              targets={STUDIO_COPILOT_TARGETS}
-              defaultTarget="general"
-              defaultOpen={true}
-              quickPrompts={[]}
-              existingExperience={resume.tailored_experience || []}
-              existingSummary={resume.tailored_summary || ""}
-              existingSkills={resume.highlighted_skills || []}
-              acceptLabel="Save to Tailored Resume"
-              startPlaceholder={`Discuss your real experience with ${opp.skill}, then tell AI to draft the story...`}
-              replyPlaceholder="Reply with details or ask AI to draft the bullet..."
-              externalPrompt={copilotPrompt}
-              onConsumeExternalPrompt={() => setCopilotPrompt(null)}
-              onPendingDraftChange={setHasUnsavedCopilotDraft}
-              onClose={() => setActiveDiscussSkill(null)}
-              onTurnComplete={({ hasDraft, error }) => {
-                if (error || !hasDraft) setInProgressSkills([]);
-              }}
-              onCoachTurn={({ messages, target_section, mode }) =>
-                askResumeCopilot(resume.id, {
-                  messages,
-                  focus_section: target_section,
-                  mode: mode || "discuss",
-                  current_summary: resume.tailored_summary || "",
-                  current_experience: sanitizeTailoredExperienceForApi(resume.tailored_experience),
-                  current_skills: resume.highlighted_skills || [],
-                })
-              }
-              onAcceptDraft={handleAcceptCopilotDraft}
-            />
-          ) : null
-        }
-        onAddGenuineGaps={handleAddGenuineGapsToResume}
-        onOpenRoadmap={onOpenRoadmap}
-        onOpenResume={onOpenResume}
-      />
-
-      {resume?.id && showBulkCopilot && !activeDiscussSkill ? (
-        <MasterAiCoachPanel
-          minimal={true}
-          title={`Co-Pilot — ${job.company}`}
-          storageKey={`cliff.resumeCopilot.v1.${resume.id}`}
-          initialSession={copilotThreads["keyword:__bulk__"] || null}
-          onSessionChange={(sessionData) => persistThreadToDb("keyword:__bulk__", sessionData)}
-          targets={STUDIO_COPILOT_TARGETS}
-          defaultTarget="general"
-          defaultOpen={true}
-          quickPrompts={[]}
-          existingExperience={resume.tailored_experience || []}
-          existingSummary={resume.tailored_summary || ""}
-          existingSkills={resume.highlighted_skills || []}
-          acceptLabel="Save to Tailored Resume"
-          startPlaceholder="Discuss your experience or request keyword updates..."
-          replyPlaceholder="Reply with details or request another revision..."
-          externalPrompt={copilotPrompt}
-          onConsumeExternalPrompt={() => setCopilotPrompt(null)}
-          onPendingDraftChange={setHasUnsavedCopilotDraft}
-          onClose={() => setShowBulkCopilot(false)}
-          onTurnComplete={({ hasDraft, error }) => {
-            if (error || !hasDraft) setInProgressSkills([]);
-          }}
-          onCoachTurn={({ messages, target_section }) =>
-            askResumeCopilot(resume.id, {
-              messages,
-              focus_section: target_section,
-              current_summary: resume.tailored_summary || "",
-              current_experience: sanitizeTailoredExperienceForApi(resume.tailored_experience),
-              current_skills: resume.highlighted_skills || [],
-            })
-          }
-          onAcceptDraft={handleAcceptCopilotDraft}
-        />
-      ) : (
-        !isLoading && !isGenerating && missingSkills.length === 0 && (
-          <div className="bg-white border border-stone-200 rounded-2xl p-8 text-center space-y-3 shadow-xs">
-            <Sparkles className="w-7 h-7 text-[#2C6E49] mx-auto" />
-            <p className="text-xs text-stone-600">No skill gaps detected for this job! Head straight to the Tailored Resume tab.</p>
+        {/* Resume Context Section */}
+        <div className="flex gap-3">
+          <div className="mt-1">
+            <FileText className="w-4 h-4 text-slate-400" />
           </div>
-        )
-      )}
+          <div className="flex-1">
+            <p className="text-[10px] font-bold text-slate-400 uppercase mb-1 tracking-tight">What Your Resume Says</p>
+            {insight.resume_context && insight.resume_context !== "Not found in resume" ? (
+              <p className="text-sm text-slate-700 leading-relaxed">
+                "{insight.resume_context}"
+              </p>
+            ) : (
+              <div className="flex items-center gap-1.5 text-amber-600 bg-amber-50 w-fit px-2 py-0.5 rounded text-xs font-semibold">
+                <AlertCircle className="w-3.5 h-3.5" />
+                Gap Detected: Missing in current resume
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* AI Recommendation Section */}
+        <div className="mt-4 pt-4 border-t border-dashed border-slate-200">
+          <div className="flex items-center gap-2 mb-2">
+            <Sparkles className="w-4 h-4 text-purple-500" />
+            <p className="text-[10px] font-bold text-purple-600 uppercase tracking-tight">AI Recommended Phrase</p>
+          </div>
+          <div className="relative group">
+            <div className="bg-purple-50/30 border border-purple-100 rounded-lg p-3 text-sm text-slate-800 leading-relaxed pr-12">
+              {insight.ai_recommendation}
+            </div>
+            <button
+              onClick={handleCopy}
+              className="absolute top-2 right-2 p-2 rounded-md bg-white border border-purple-200 text-purple-600 hover:bg-purple-600 hover:text-white transition-all shadow-sm"
+              title="Copy to clipboard"
+            >
+              {copied ? <CheckCircle className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+            </button>
+          </div>
+        </div>
+      </div>
     </div>
   );
-}
+};
+
+const KeywordInsertionPanel = ({ keywords, onKeywordAction }) => {
+  if (!keywords || keywords.length === 0) {
+    return (
+      <div className="text-center py-16 bg-slate-50 rounded-2xl border-2 border-dashed border-slate-200">
+        <div className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-slate-100 text-slate-400 mb-4">
+          <Target className="w-6 h-6" />
+        </div>
+        <p className="text-slate-500 font-medium">No keyword insights available for this analysis.</p>
+        <p className="text-slate-400 text-sm">Upload a job description to start optimizing.</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="max-w-3xl mx-auto pb-12">
+      <div className="mb-8">
+        <h2 className="text-3xl font-extrabold text-slate-900 tracking-tight">Keyword Optimization</h2>
+        <p className="text-slate-500 mt-2 text-lg">
+          Bridge the gap between your experience and the job requirements.
+        </p>
+      </div>
+      
+      <div className="space-y-4">
+        {keywords.map((keyword, index) => (
+          <KeywordCard 
+            key={`${keyword.keyword}-${index}`} 
+            insight={keyword} 
+            onCopy={onKeywordAction}
+          />
+        ))}
+      </div>
+    </div>
+  );
+};
+
+export default KeywordInsertionPanel;
