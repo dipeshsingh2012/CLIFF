@@ -1,0 +1,32 @@
+{
+  "prs": {
+    "dipeshsingh2012/CLIFF#custom-1798708622635-m1wy": {
+      "pr_number": "custom-1798708622635-m1wy",
+      "repo": "dipeshsingh2012/CLIFF",
+      "current_stage": "dev-agent:toggled_development",
+      "remediations_count": 0,
+      "is_blocked": false,
+      "blocked_reason": null,
+      "runs": [
+        {
+          "agent": "dev-agent",
+          "action": "toggled_development",
+          "verdict": null,
+          "input_tokens": 4184,
+          "output_tokens": 6668,
+          "estimated_cost_usd": 0.0046283999999999995,
+          "timestamp": 1798783741.2022371
+        }
+      ],
+      "total_tokens": 10852,
+      "total_cost_usd": 0.0046283999999999995,
+      "created_at": 1798783741.2022314,
+      "updated_at": 1798783741.2022727
+    }
+  },
+  "issues": {},
+  "telemetry": {
+    "total_runs": 1,
+    "total_cost_usd": 0.0046283999999999995
+  }
+}
