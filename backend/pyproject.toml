@@ -1,0 +1,15 @@
+[tool.pytest.ini_options]
+# This is the critical fix for "Collection Errors". 
+# It tells pytest to treat the 'backend' directory as a root for imports.
+pythonpath = ["."]
+testpaths = ["tests", "backend/tests"]
+
+# This fixes the PytestDeprecationWarning regarding asyncio loop scope.
+asyncio_default_fixture_loop_scope = "function"
+
+# Standard testing configuration
+addopts = "--strict-markers --tb=short"
+markers = [
+    "slow: marks tests as slow (deselect with '-m \"not slow\"\")",
+    "integration: marks integration tests",
+]
